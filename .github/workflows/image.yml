@@ -16,6 +16,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   IMAGE: ghcr.io/speeder2000/easypsk-radius
+  # BuildKit's provenance embeds the whole GitHub event payload, which includes
+  # the pusher's account email. Keep it out of the image and out of the logs.
+  BUILDX_METADATA_PROVENANCE: disabled
   # Publish only from the Speeder2000 repository; never from forks or PRs.
   PUBLISH: ${{ github.event_name != 'pull_request' && github.repository_owner == 'Speeder2000' }}
 jobs:
@@ -42,6 +45,7 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           load: true
+          provenance: false
           tags: easypsk-radius:test
           cache-from: type=gha,scope=image-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
@@ -63,7 +67,8 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=image-${{ matrix.arch }}
-          provenance: mode=min
+          provenance: false
+          sbom: false
       - name: Record digest
         if: env.PUBLISH == 'true'
         env:
