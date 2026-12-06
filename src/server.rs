@@ -63,9 +63,9 @@ impl Dedup {
 
 /// Shared-secret lookup and packet authentication common to both ports.
 /// Returns `None` (drop silently, as RFC 2865 requires) for anything not trustworthy.
-fn admit<'a>(shared: &'a Shared, buf: &[u8], src: SocketAddr) -> Option<(Packet, &'a [u8])> {
-    let Some(secret) = shared.cfg.client_secret(src.ip()) else {
-        tracing::warn!(%src, "dropping RADIUS packet from an address not in EASYPSK_RADIUS_CLIENTS");
+fn admit(shared: &Shared, buf: &[u8], src: SocketAddr) -> Option<(Packet, Vec<u8>)> {
+    let Some(secret) = shared.client_secret(src.ip()) else {
+        tracing::warn!(%src, "dropping RADIUS packet from an address that is not a configured controller (add it in the web UI)");
         return None;
     };
     let pkt = match Packet::parse(buf) {
@@ -75,7 +75,7 @@ fn admit<'a>(shared: &'a Shared, buf: &[u8], src: SocketAddr) -> Option<(Packet,
             return None;
         }
     };
-    match pkt.message_authenticator_ok(secret) {
+    match pkt.message_authenticator_ok(&secret) {
         Some(true) => {}
         Some(false) => {
             tracing::warn!(%src, "dropping packet with a bad Message-Authenticator (wrong shared secret?)");
@@ -118,7 +118,6 @@ pub async fn run_auth(shared: Arc<Shared>, sock: Arc<UdpSocket>) -> Result<()> {
         let Some((pkt, secret)) = admit(&shared, &buf[..n], src) else {
             continue;
         };
-        let secret = secret.to_vec();
 
         let key = (src, pkt.id, pkt.authenticator);
         let seen = dedup.lock().unwrap_or_else(|e| e.into_inner()).check(key);
@@ -190,7 +189,7 @@ pub async fn run_acct(shared: Arc<Shared>, sock: Arc<UdpSocket>) -> Result<()> {
         if pkt.code != ACCOUNTING_REQUEST {
             continue;
         }
-        if !pkt.accounting_authenticator_ok(secret) {
+        if !pkt.accounting_authenticator_ok(&secret) {
             tracing::warn!(%src, "dropping Accounting-Request with a bad authenticator (wrong shared secret?)");
             continue;
         }
@@ -204,7 +203,7 @@ pub async fn run_acct(shared: Arc<Shared>, sock: Arc<UdpSocket>) -> Result<()> {
             user = pkt.attr_str(radius::ATTR_USER_NAME).unwrap_or_default(),
             "Accounting-Request"
         );
-        let resp = Reply::new().encode(ACCOUNTING_RESPONSE, &pkt, secret);
+        let resp = Reply::new().encode(ACCOUNTING_RESPONSE, &pkt, &secret);
         let _ = sock.send_to(&resp, src).await;
     }
 }

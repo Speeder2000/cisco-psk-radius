@@ -22,6 +22,7 @@ use crate::config::{Config, Role};
 const AAD: &[u8] = b"easypsk-passphrase-v1";
 
 pub struct Keys {
+    master: [u8; 32],
     enc: Aes256Gcm,
     sync_token: String,
     sync_sign: [u8; 32],
@@ -31,7 +32,7 @@ pub fn generate_master_key() -> String {
     B64.encode(rand::random::<[u8; 32]>())
 }
 
-fn decode_master(s: &str) -> Result<[u8; 32]> {
+pub fn decode_master(s: &str) -> Result<[u8; 32]> {
     let raw = B64
         .decode(s.trim())
         .context("master key is not valid base64")?;
@@ -52,42 +53,64 @@ impl Keys {
         hk.expand(b"easypsk/sync-signature", &mut sign)
             .expect("HKDF length");
         Self {
+            master: *master,
             enc: Aes256Gcm::new(&enc.into()),
             sync_token: hex::encode(token),
             sync_sign: sign,
         }
     }
 
-    /// Loads the master key from EASYPSK_MASTER_KEY or `<data>/master.key`.
-    /// A primary with neither generates one; a replica must be given the primary's.
+    /// Loads the master key from `<data>/master.key`.
+    ///
+    /// EASYPSK_MASTER_KEY, if set, is written to that file on first start (so the
+    /// variable can then be removed from the container settings). A primary with
+    /// neither generates a key. A replica without a key waits for one first (see keysetup.rs).
     pub fn load(cfg: &Config) -> Result<Self> {
-        if let Some(k) = &cfg.master_key {
-            return Ok(Self::from_master(
-                &decode_master(k).context("EASYPSK_MASTER_KEY")?,
-            ));
-        }
-        let path = cfg.data_dir.join("master.key");
-        if path.exists() {
+        let path = master_key_path(cfg);
+        let from_file = if path.exists() {
             let s = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
-            return Ok(Self::from_master(
-                &decode_master(&s).with_context(|| path.display().to_string())?,
-            ));
+            Some(decode_master(&s).with_context(|| path.display().to_string())?)
+        } else {
+            None
+        };
+        if let Some(k) = &cfg.master_key {
+            let from_env = decode_master(k).context("EASYPSK_MASTER_KEY")?;
+            match from_file {
+                Some(f) if f != from_env => bail!(
+                    "EASYPSK_MASTER_KEY differs from {}: remove the variable (the file is used) or delete the file",
+                    path.display()
+                ),
+                Some(_) => tracing::warn!(
+                    "EASYPSK_MASTER_KEY is stored in {}; remove the variable from the container settings",
+                    path.display()
+                ),
+                None => {
+                    write_private(&path, &B64.encode(from_env))?;
+                    tracing::warn!(
+                        "saved EASYPSK_MASTER_KEY to {}; remove the variable from the container settings",
+                        path.display()
+                    );
+                }
+            }
+            return Ok(Self::from_master(&from_env));
+        }
+        if let Some(k) = from_file {
+            return Ok(Self::from_master(&k));
         }
         if cfg.role == Role::Replica {
             bail!(
-                "no master key: set EASYPSK_MASTER_KEY on this replica to the primary's key \
-                 (shown by `docker exec <primary> easypsk show-key`, or in its {}/master.key)",
-                cfg.data_dir.display()
+                "this replica has no master key: enter the primary's key in this node's web UI, or copy master.key into the data folder"
             );
         }
         let key = generate_master_key();
         write_private(&path, &key)?;
-        tracing::warn!(
-            path = %path.display(),
-            "generated a new master key; give the replica the same key (EASYPSK_MASTER_KEY) and back this file up"
-        );
+        tracing::warn!(path = %path.display(), "generated a new master key; back up the data folder");
         Ok(Self::from_master(&decode_master(&key)?))
+    }
+
+    pub fn master_b64(&self) -> String {
+        B64.encode(self.master)
     }
 
     pub fn seal(&self, passphrase: &str) -> String {
@@ -141,6 +164,10 @@ impl Keys {
         m.update(body);
         m.verify_slice(&sig).is_ok()
     }
+}
+
+pub fn master_key_path(cfg: &Config) -> std::path::PathBuf {
+    cfg.data_dir.join("master.key")
 }
 
 pub fn write_private(path: &Path, contents: &str) -> Result<()> {

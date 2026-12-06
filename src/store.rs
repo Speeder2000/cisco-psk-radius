@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! SQLite storage for SSIDs and PSKs. Passphrases are stored sealed (AES-GCM).
+//! SQLite storage: SSIDs, PSKs, RADIUS clients (controllers) and web admins.
+//! Passphrases and RADIUS secrets are stored sealed (AES-GCM); admin
+//! passwords as argon2id hashes.
 //!
 //! Every write bumps `revision` in the same transaction, which is what the
 //! replica compares to know whether it is current.
@@ -10,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
 
-pub const SNAPSHOT_FORMAT: u32 = 1;
+pub const SNAPSHOT_FORMAT: u32 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -37,6 +39,17 @@ CREATE TABLE IF NOT EXISTS psks (
     updated_at     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS psks_by_ssid ON psks(ssid_id);
+CREATE TABLE IF NOT EXISTS radius_clients (
+    id          INTEGER PRIMARY KEY,
+    cidr        TEXT NOT NULL UNIQUE,
+    secret_enc  TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS admins (
+    username   TEXT PRIMARY KEY,
+    pw_hash    TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -76,6 +89,21 @@ pub struct PskFields {
     pub note: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClientRow {
+    pub id: i64,
+    pub cidr: String,
+    pub secret_enc: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminRow {
+    pub username: String,
+    pub pw_hash: String,
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub format: u32,
@@ -88,6 +116,10 @@ pub struct Snapshot {
     pub ssids: Vec<SsidRow>,
     #[serde(default)]
     pub psks: Vec<PskRow>,
+    #[serde(default)]
+    pub clients: Vec<ClientRow>,
+    #[serde(default)]
+    pub admins: Vec<AdminRow>,
 }
 
 pub struct Store {
@@ -308,6 +340,145 @@ impl Store {
         Ok(n > 0)
     }
 
+    pub fn clients(&self) -> Result<Vec<ClientRow>> {
+        let c = self.conn();
+        let mut st = c.prepare(
+            "SELECT id, cidr, secret_enc, description FROM radius_clients ORDER BY cidr",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(ClientRow {
+                id: r.get(0)?,
+                cidr: r.get(1)?,
+                secret_enc: r.get(2)?,
+                description: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn insert_client(&self, cidr: &str, secret_enc: &str, description: &str) -> Result<i64> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM radius_clients WHERE cidr = ?1)",
+            [cidr],
+            |r| r.get(0),
+        )?;
+        if exists {
+            bail!("controller {cidr} is already listed");
+        }
+        tx.execute(
+            "INSERT INTO radius_clients(cidr, secret_enc, description) VALUES (?1, ?2, ?3)",
+            params![cidr, secret_enc, description],
+        )?;
+        let id = tx.last_insert_rowid();
+        bump(&tx)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Updates a controller; `secret_enc = None` keeps the current secret.
+    pub fn update_client(
+        &self,
+        id: i64,
+        cidr: &str,
+        secret_enc: Option<&str>,
+        description: &str,
+    ) -> Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let clash: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM radius_clients WHERE cidr = ?1 AND id <> ?2)",
+            params![cidr, id],
+            |r| r.get(0),
+        )?;
+        if clash {
+            bail!("controller {cidr} is already listed");
+        }
+        let n = tx.execute(
+            "UPDATE radius_clients SET cidr = ?2, secret_enc = COALESCE(?3, secret_enc), description = ?4 WHERE id = ?1",
+            params![id, cidr, secret_enc, description],
+        )?;
+        if n > 0 {
+            bump(&tx)?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_client(&self, id: i64) -> Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let n = tx.execute("DELETE FROM radius_clients WHERE id = ?1", [id])?;
+        if n > 0 {
+            bump(&tx)?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    pub fn admins(&self) -> Result<Vec<AdminRow>> {
+        let c = self.conn();
+        let mut st =
+            c.prepare("SELECT username, pw_hash, updated_at FROM admins ORDER BY username")?;
+        let rows = st.query_map([], |r| {
+            Ok(AdminRow {
+                username: r.get(0)?,
+                pw_hash: r.get(1)?,
+                updated_at: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn admin(&self, username: &str) -> Result<Option<AdminRow>> {
+        let c = self.conn();
+        Ok(c.query_row(
+            "SELECT username, pw_hash, updated_at FROM admins WHERE username = ?1",
+            [username],
+            |r| {
+                Ok(AdminRow {
+                    username: r.get(0)?,
+                    pw_hash: r.get(1)?,
+                    updated_at: r.get(2)?,
+                })
+            },
+        )
+        .optional()?)
+    }
+
+    /// Creates the first admin. Fails if any admin exists, so a setup request
+    /// cannot replace an existing account.
+    pub fn create_first_admin(&self, username: &str, pw_hash: &str) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let any: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM admins)", [], |r| r.get(0))?;
+        if any {
+            bail!("an admin account already exists");
+        }
+        tx.execute(
+            "INSERT INTO admins(username, pw_hash, updated_at) VALUES (?1, ?2, ?3)",
+            params![username, pw_hash, now()],
+        )?;
+        bump(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_admin_password(&self, username: &str, pw_hash: &str) -> Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let n = tx.execute(
+            "UPDATE admins SET pw_hash = ?2, updated_at = ?3 WHERE username = ?1",
+            params![username, pw_hash, now()],
+        )?;
+        if n > 0 {
+            bump(&tx)?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot> {
         let (db_id, revision) = self.version()?;
         Ok(Snapshot {
@@ -318,6 +489,8 @@ impl Store {
             unchanged: false,
             ssids: self.ssids()?,
             psks: self.psks()?,
+            clients: self.clients()?,
+            admins: self.admins()?,
         })
     }
 
@@ -350,6 +523,20 @@ impl Store {
                     p.created_at,
                     p.updated_at
                 ],
+            )?;
+        }
+        tx.execute("DELETE FROM radius_clients", [])?;
+        for r in &s.clients {
+            tx.execute(
+                "INSERT INTO radius_clients(id, cidr, secret_enc, description) VALUES (?1, ?2, ?3, ?4)",
+                params![r.id, r.cidr, r.secret_enc, r.description],
+            )?;
+        }
+        tx.execute("DELETE FROM admins", [])?;
+        for a in &s.admins {
+            tx.execute(
+                "INSERT INTO admins(username, pw_hash, updated_at) VALUES (?1, ?2, ?3)",
+                params![a.username, a.pw_hash, a.updated_at],
             )?;
         }
         tx.execute("UPDATE meta SET value = ?1 WHERE key = 'db_id'", [&s.db_id])?;
@@ -403,6 +590,27 @@ mod tests {
         assert_eq!(b.version().unwrap(), (db_id, r1));
         assert_eq!(b.psks().unwrap(), a.psks().unwrap());
         assert_eq!(b.ssids().unwrap(), a.ssids().unwrap());
+
+        let c = a
+            .insert_client("10.0.0.0/24", "sealed-secret", "wlc")
+            .unwrap();
+        assert!(a.insert_client("10.0.0.0/24", "x", "").is_err());
+        assert!(a.update_client(c, "10.0.0.5/32", None, "wlc-a").unwrap());
+        a.create_first_admin("admin", "hash1").unwrap();
+        assert!(
+            a.create_first_admin("other", "hash2").is_err(),
+            "setup cannot run twice"
+        );
+        assert!(a.set_admin_password("admin", "hash3").unwrap());
+        let b = Store::open_in_memory().unwrap();
+        b.apply_snapshot(&a.snapshot().unwrap()).unwrap();
+        assert_eq!(b.clients().unwrap(), a.clients().unwrap());
+        assert_eq!(
+            b.clients().unwrap()[0].secret_enc,
+            "sealed-secret",
+            "secret kept when not given"
+        );
+        assert_eq!(b.admin("admin").unwrap().unwrap().pw_hash, "hash3");
 
         assert!(a.delete_ssid(s).unwrap());
         assert!(a.psks().unwrap().is_empty(), "PSKs cascade with their SSID");

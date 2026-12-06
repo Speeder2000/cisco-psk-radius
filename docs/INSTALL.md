@@ -7,20 +7,12 @@ The image is `ghcr.io/speeder2000/easypsk-radius:latest` (amd64 and arm64), publ
 ## 1. Primary on Unraid (no compose)
 
 1. Copy [`deploy/unraid/easypsk-radius.xml`](../deploy/unraid/easypsk-radius.xml) to `/boot/config/plugins/dockerMan/templates-user/my-easypsk-radius.xml` on the flash drive.
-2. In **Docker → Add Container**, choose **easypsk-radius** under *Template* and fill in:
-   - **Role**: `primary`
-   - **Allowed controllers**: your WLC's IP, e.g. `10.0.10.5` (a subnet works too)
-   - **RADIUS shared secret**: a long random string; you enter the same secret on the WLC
-   - **Admin password**: for the web UI
-   - **Master key**: leave empty; it is generated on first start
-3. **Apply**. Then open the web UI from the container's menu: `https://<unraid-ip>:8443/`. The certificate is self-signed, so expect one browser warning.
-4. Copy the master key for the replica. In the Unraid terminal, run:
+2. In **Docker → Add Container**, choose **easypsk-radius** under *Template*, set **Role** to `primary` and **Apply**. The template has no password or key fields: secrets are kept in the database (encrypted) and in `master.key`, never in the container settings.
+3. Open the container's log (Docker tab → container icon → **Logs**) and copy the setup code from the line `no web admin yet: open the web UI and enter setup code XXXX-XXXX-XXXX-XXXX`.
+4. Open the web UI from the container's menu: `https://<unraid-ip>:8443/`. The certificate is self-signed, so expect one browser warning. Enter the setup code and choose the admin user name and password. The code works once.
+5. Under **Controllers**, add your WLC's IP (a subnet works too) and a shared secret (the ⟳ button generates one). You enter the same secret on the WLC. RADIUS requests from anything not listed are dropped.
 
-   ```sh
-   docker exec easypsk-radius easypsk show-key
-   ```
-
-   Keep it secret. It decrypts the stored PSKs. It is also saved in `/mnt/user/appdata/easypsk-radius/master.key`.
+The master key is generated on first start in `/mnt/user/appdata/easypsk-radius/master.key`. It decrypts the stored PSKs and controller secrets: keep an offline copy with your backups.
 
 **Networking.** The default `bridge` mode works, and the WLC's real source IP still reaches the container. If you prefer the container on its own LAN address, choose *Network type: Custom: br0*, give it a fixed IP, and use that IP on the WLC.
 
@@ -28,7 +20,7 @@ The image is `ghcr.io/speeder2000/easypsk-radius:latest` (amd64 and arm64), publ
 
 ## 2. Replica on Proxmox
 
-Run Docker in a VM or in a Debian/Ubuntu LXC container (*Options → Features: nesting=1, keyctl=1*), then:
+Run Docker in a VM or in a Debian/Ubuntu LXC container (*Options → Features: nesting=1, keyctl=1*), then start the replica. It needs no secrets either:
 
 ```sh
 mkdir -p /opt/easypsk-radius
@@ -38,15 +30,18 @@ docker run -d --name easypsk-radius --restart unless-stopped \
   -e EASYPSK_ROLE=replica \
   -e EASYPSK_NODE_NAME=proxmox \
   -e EASYPSK_PRIMARY_URL=https://<unraid-ip>:8443 \
-  -e EASYPSK_MASTER_KEY='<key from step 1.4>' \
-  -e EASYPSK_RADIUS_CLIENTS=10.0.10.5 \
-  -e EASYPSK_RADIUS_SECRET='<same secret as the primary>' \
-  -e EASYPSK_ADMIN_PASSWORD='<web UI password>' \
   -e PUID=1000 -e PGID=1000 \
   ghcr.io/speeder2000/easypsk-radius:latest
 ```
 
 `--network host` makes the container listen directly on the host's 1812/udp, 1813/udp and 8443/tcp. To use port mapping instead, replace it with `-p 1812:1812/udp -p 1813:1813/udp -p 8443:8443`.
+
+On first start the replica has no master key, so it waits and serves a single page at `https://<proxmox-ip>:8443/`:
+
+1. In the **primary's** web UI, under *Status*, enter your password and click **Show master key**. Copy the key.
+2. Paste it into the replica's page and click **Save key**. The replica checks the key against the primary (a wrong key is refused), saves it to `/opt/easypsk-radius/master.key` and starts normally. Reload the page and log in with the primary's admin account: accounts and controllers are synced from the primary.
+
+Plan b, without the web UI: copy `master.key` from the primary's appdata folder to `/opt/easypsk-radius/master.key` (readable by `PUID`, mode 600). The waiting replica picks it up within a few seconds. `docker exec easypsk-radius easypsk show-key` on the primary prints the key too.
 
 Check the replica:
 - Its web UI shows *Read-only replica* and the time of its last sync.
@@ -108,7 +103,7 @@ Two PSKs on the same SSID can't share a passphrase, because the server couldn't 
 
 ## 5. Test without a client
 
-From any host listed in `EASYPSK_RADIUS_CLIENTS` (add your test machine's IP temporarily), send a request built exactly like a controller's:
+From any host listed under **Controllers** (add your test machine's IP temporarily), send a request built exactly like a controller's:
 
 ```sh
 docker run --rm --network host --entrypoint easypsk ghcr.io/speeder2000/easypsk-radius:latest \
@@ -123,7 +118,7 @@ The output is `Access-Accept`, followed by the segment the controller would rece
 |---|---|
 | Primary down for a while | Nothing. The WLC uses the replica; PSKs work, but you can't edit them until the primary returns. |
 | Primary lost; you need to edit | On the replica, set `EASYPSK_ROLE=primary` and remove `EASYPSK_PRIMARY_URL`, then restart. It keeps all data and accepts edits. |
-| Old primary comes back | Start it as `replica`, with `EASYPSK_PRIMARY_URL` pointing at the new primary and the same master key. It replaces its copy with the new primary's on the first sync. |
+| Old primary comes back | Start it as `replica`, with `EASYPSK_PRIMARY_URL` pointing at the new primary. It keeps its `master.key`, which is the same key. It replaces its copy with the new primary's on the first sync. |
 | Switch back later | Same steps in reverse. |
 
 Never run two primaries at the same time. Each would accept edits that the other never sees.
@@ -132,10 +127,10 @@ Never run two primaries at the same time. Each would accept edits that the other
 
 | Symptom | Cause |
 |---|---|
-| No reply at all (WLC marks the server dead) | The WLC's source IP is not in `EASYPSK_RADIUS_CLIENTS`, the secret is wrong, or Message-Authenticator is missing. Each case is logged as a warning. |
+| No reply at all (WLC marks the server dead) | The WLC's source IP is not listed under **Controllers**, the secret is wrong, or Message-Authenticator is missing. Each case is logged as a warning. |
 | Reject, cause 2 | The passphrase is not configured on that SSID, the SSID name differs (case, spaces), or the PSK is disabled, expired or not yet valid. |
 | Reject, cause 5 | PMF or FT is enabled on the WLAN. |
 | Reject, cause 6 | The WLAN is not set to Easy-PSK. A request without `cisco-8021x-data` is a plain MAC-filtering request. |
-| Replica: "bad sync token" or "signature does not verify" | The replica's `EASYPSK_MASTER_KEY` differs from the primary's. |
+| Replica: "bad sync token" or "signature does not verify" | The replica's `master.key` differs from the primary's. Stop it, delete its `master.key` and `easypsk.db`, and set it up again. |
 | Replica: "generated … away from this node's clock" | NTP is not running on one of the hosts. |
 | PSK listed as *undecryptable* | The database was copied without its master key. |

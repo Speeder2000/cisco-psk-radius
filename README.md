@@ -35,7 +35,8 @@ Differences from a direct implementation of the article:
 - **The PMK is cached.** It depends only on the passphrase and SSID, so it is derived once per PSK, when the PSK is loaded. A request then costs about two HMACs per candidate (microseconds), not 4096 PBKDF2 rounds. Thousands of PSKs on one SSID are not a problem.
 - **It fails closed.** A missing or malformed field means reject. A PSK only matches on its own SSID, and only inside its valid-from/expiry window.
 - **It protects against BlastRADIUS.** Message-Authenticator is required on requests and added to every reply. Packets from addresses not in the allowed list are dropped silently.
-- **Passphrases are encrypted at rest** with AES-256-GCM, under a key derived from the master key.
+- **Passphrases and controller secrets are encrypted at rest** with AES-256-GCM, under a key derived from the master key.
+- **No secrets in the container settings.** The web admin is created with a one-time setup code from the log (argon2id password hash in the database). Controllers and their RADIUS secrets are managed in the UI and synced to replicas. A new replica asks for the primary's master key in its own web UI and checks it against the primary before saving it. `docker inspect` shows no password or key.
 
 ## Redundancy
 
@@ -62,22 +63,17 @@ Differences from a direct implementation of the article:
 
 See **[docs/INSTALL.md](docs/INSTALL.md)**. It covers Unraid (template, no compose), Proxmox (`docker run`), controller configuration and testing.
 
-Everything is set with environment variables. Everything persistent lives in the folder mapped to `/data`:
+Settings are environment variables; none of them is a secret. Everything persistent lives in the folder mapped to `/data`:
 
 | File in `/data` | What |
 |---|---|
-| `easypsk.db` (+ `-wal`, `-shm`) | SQLite database: SSIDs and PSKs (passphrases encrypted) |
-| `master.key` | master key (primary only, when not set by variable) |
+| `easypsk.db` (+ `-wal`, `-shm`) | SQLite database: SSIDs, PSKs and controllers (secrets encrypted), admin accounts (argon2id hashes) |
+| `master.key` | master key: generated on the primary, entered once on a replica. Keep an offline copy. |
 | `tls/cert.pem`, `tls/key.pem` | web certificate (self-signed on first start; replace with your own) |
 
 | Variable | Default | |
 |---|---|---|
 | `EASYPSK_ROLE` | `primary` | `primary` or `replica` |
-| `EASYPSK_RADIUS_CLIENTS` | **required** | controller IPs/CIDRs, comma separated; `cidr=secret` overrides the secret per entry |
-| `EASYPSK_RADIUS_SECRET` | required unless every client has its own | RADIUS shared secret |
-| `EASYPSK_ADMIN_PASSWORD` | unset = UI disabled | web UI password (HTTP Basic) |
-| `EASYPSK_ADMIN_USER` | `admin` | web UI user |
-| `EASYPSK_MASTER_KEY` | generated on the primary | base64, 32 bytes; **required on the replica** (same as the primary's) |
 | `EASYPSK_PRIMARY_URL` | | replica only: e.g. `https://10.0.20.10:8443` |
 | `EASYPSK_NODE_NAME` | container hostname | shown in the UI |
 | `EASYPSK_SYNC_INTERVAL` | `10` | replica poll interval, seconds |
@@ -94,6 +90,8 @@ Everything is set with environment variables. Everything persistent lives in the
 | `PUID` / `PGID` | `99` / `100` | owner of `/data` (Unraid `nobody:users`) |
 
 The container runs as `PUID:PGID` with no capabilities. All of its ports are above 1024.
+
+**Upgrading from 0.1 (secrets in variables).** On its first start a primary imports `EASYPSK_RADIUS_CLIENTS`/`EASYPSK_RADIUS_SECRET` into the database, creates the admin from `EASYPSK_ADMIN_USER`/`EASYPSK_ADMIN_PASSWORD`, and writes `EASYPSK_MASTER_KEY` to `master.key`, each only if not already present. The log then asks you to remove the variables. Replicas ignore them. Scripts can still use HTTP Basic with the admin account against the API.
 
 ## Not yet verified against a real controller
 

@@ -188,7 +188,7 @@ pub fn run(args: &[String]) -> Result<()> {
     sock.send_to(&req, addr)?;
     let mut buf = [0u8; 4096];
     let (n, _) = sock.recv_from(&mut buf).context(
-        "no response within 3s: is this host listed in EASYPSK_RADIUS_CLIENTS, and is the secret right? (the server drops unknown clients silently)",
+        "no response within 3s: is this host listed under Controllers in the web UI, and is the secret right? (the server drops unknown clients silently)",
     )?;
     let resp = &buf[..n];
     if !response_authenticator_ok(resp, &req_auth, secret.as_bytes()) {

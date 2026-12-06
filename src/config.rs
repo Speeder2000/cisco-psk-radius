@@ -36,7 +36,9 @@ pub struct Config {
     pub radius_bind: IpAddr,
     pub auth_port: u16,
     pub acct_port: u16,
-    pub clients: Vec<RadiusClient>,
+    /// From EASYPSK_RADIUS_CLIENTS/SECRET: imported into the database once, on
+    /// a primary whose database has no controllers yet.
+    pub bootstrap_clients: Vec<RadiusClient>,
     pub require_message_authenticator: bool,
     pub max_in_flight: usize,
 
@@ -44,8 +46,9 @@ pub struct Config {
     pub web_port: u16,
     pub web_tls: bool,
     pub web_tls_names: Vec<String>,
-    pub admin_user: String,
-    pub admin_password: Option<String>,
+    /// From EASYPSK_ADMIN_USER/PASSWORD: creates the first admin if none exists.
+    pub bootstrap_admin_user: String,
+    pub bootstrap_admin_password: Option<String>,
 
     pub primary_url: Option<String>,
     pub sync_interval: Duration,
@@ -101,19 +104,40 @@ pub fn parse_clients(spec: &str, default_secret: Option<&str>) -> Result<Vec<Rad
         if secret.is_empty() {
             bail!("RADIUS client {addr} has an empty secret");
         }
-        let net: IpNet = match addr.parse::<IpNet>() {
-            Ok(n) => n.trunc(),
-            Err(_) => addr
-                .parse::<IpAddr>()
-                .with_context(|| format!("invalid RADIUS client address {addr:?}"))?
-                .into(),
-        };
+        let net = parse_net(addr)?;
         out.push(RadiusClient {
             net,
             secret: secret.into_bytes(),
         });
     }
     Ok(out)
+}
+
+/// An IP address or CIDR network (host bits cleared).
+pub fn parse_net(addr: &str) -> Result<IpNet> {
+    Ok(match addr.trim().parse::<IpNet>() {
+        Ok(n) => n.trunc(),
+        Err(_) => addr
+            .trim()
+            .parse::<IpAddr>()
+            .with_context(|| {
+                format!(
+                    "invalid address {addr:?}: expected an IP or a network such as 10.0.10.0/24"
+                )
+            })?
+            .into(),
+    })
+}
+
+/// The shared secret for a source address, if it is an allowed RADIUS client.
+/// The most specific matching network wins.
+pub fn lookup_secret(clients: &[RadiusClient], ip: IpAddr) -> Option<&[u8]> {
+    let ip = ip.to_canonical();
+    clients
+        .iter()
+        .filter(|c| c.net.contains(&ip))
+        .max_by_key(|c| c.net.prefix_len())
+        .map(|c| c.secret.as_slice())
 }
 
 impl Config {
@@ -129,9 +153,10 @@ impl Config {
         };
 
         let default_secret = env("RADIUS_SECRET");
-        let clients_spec = env("RADIUS_CLIENTS")
-            .context("EASYPSK_RADIUS_CLIENTS is required: the controller (WLC) addresses allowed to send RADIUS, e.g. 10.0.10.5 or 10.0.10.0/24")?;
-        let clients = parse_clients(&clients_spec, default_secret.as_deref())?;
+        let bootstrap_clients = match env("RADIUS_CLIENTS") {
+            Some(spec) => parse_clients(&spec, default_secret.as_deref())?,
+            None => Vec::new(),
+        };
 
         let node_name = env("NODE_NAME")
             .or_else(|| {
@@ -168,30 +193,19 @@ impl Config {
             radius_bind: env_parse("RADIUS_BIND", IpAddr::from([0, 0, 0, 0]))?,
             auth_port: env_parse("RADIUS_AUTH_PORT", 1812)?,
             acct_port: env_parse("RADIUS_ACCT_PORT", 1813)?,
-            clients,
+            bootstrap_clients,
             require_message_authenticator: env_bool("REQUIRE_MESSAGE_AUTHENTICATOR", true)?,
             max_in_flight: env_parse("MAX_IN_FLIGHT", 256)?,
             web_bind: env_parse("WEB_BIND", IpAddr::from([0, 0, 0, 0]))?,
             web_port: env_parse("WEB_PORT", 8443)?,
             web_tls: env_bool("WEB_TLS", true)?,
             web_tls_names,
-            admin_user: env("ADMIN_USER").unwrap_or_else(|| "admin".into()),
-            admin_password: env("ADMIN_PASSWORD"),
+            bootstrap_admin_user: env("ADMIN_USER").unwrap_or_else(|| "admin".into()),
+            bootstrap_admin_password: env("ADMIN_PASSWORD"),
             primary_url,
             sync_interval: Duration::from_secs(env_parse("SYNC_INTERVAL", 10u64)?.max(2)),
             sync_max_skew: Duration::from_secs(env_parse("SYNC_MAX_SKEW", 300u64)?),
         })
-    }
-
-    /// The shared secret for a source address, if it is an allowed RADIUS client.
-    /// The most specific matching network wins.
-    pub fn client_secret(&self, ip: IpAddr) -> Option<&[u8]> {
-        let ip = ip.to_canonical();
-        self.clients
-            .iter()
-            .filter(|c| c.net.contains(&ip))
-            .max_by_key(|c| c.net.prefix_len())
-            .map(|c| c.secret.as_slice())
     }
 }
 
@@ -206,44 +220,12 @@ mod tests {
             Some("shared"),
         )
         .unwrap();
-        let cfg = Config {
-            role: Role::Primary,
-            node_name: "t".into(),
-            data_dir: ".".into(),
-            master_key: None,
-            radius_bind: [0, 0, 0, 0].into(),
-            auth_port: 0,
-            acct_port: 0,
-            clients,
-            require_message_authenticator: true,
-            max_in_flight: 1,
-            web_bind: [0, 0, 0, 0].into(),
-            web_port: 0,
-            web_tls: false,
-            web_tls_names: vec![],
-            admin_user: "a".into(),
-            admin_password: None,
-            primary_url: None,
-            sync_interval: Duration::from_secs(10),
-            sync_max_skew: Duration::from_secs(300),
-        };
-        assert_eq!(
-            cfg.client_secret("10.0.0.5".parse().unwrap()),
-            Some(&b"special"[..])
-        );
-        assert_eq!(
-            cfg.client_secret("10.0.0.6".parse().unwrap()),
-            Some(&b"shared"[..])
-        );
-        assert_eq!(
-            cfg.client_secret("::ffff:10.0.0.7".parse().unwrap()),
-            Some(&b"shared"[..])
-        );
-        assert_eq!(
-            cfg.client_secret("192.168.1.10".parse().unwrap()),
-            Some(&b"shared"[..])
-        );
-        assert_eq!(cfg.client_secret("192.168.1.11".parse().unwrap()), None);
+        let get = |ip: &str| lookup_secret(&clients, ip.parse().unwrap());
+        assert_eq!(get("10.0.0.5"), Some(&b"special"[..]));
+        assert_eq!(get("10.0.0.6"), Some(&b"shared"[..]));
+        assert_eq!(get("::ffff:10.0.0.7"), Some(&b"shared"[..]));
+        assert_eq!(get("192.168.1.10"), Some(&b"shared"[..]));
+        assert_eq!(get("192.168.1.11"), None);
     }
 
     #[test]
@@ -251,5 +233,9 @@ mod tests {
         assert!(parse_clients("10.0.0.1", None).is_err());
         assert!(parse_clients("not-an-ip", Some("s")).is_err());
         assert!(parse_clients("10.0.0.1=", Some("s")).is_err());
+        assert_eq!(
+            parse_net("10.0.10.7/24").unwrap().to_string(),
+            "10.0.10.0/24"
+        );
     }
 }

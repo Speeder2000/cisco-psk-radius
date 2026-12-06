@@ -17,6 +17,8 @@ use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::config::Config;
+use crate::keys::Keys;
 use crate::state::{ReplicaSeen, Shared};
 use crate::store::{SNAPSHOT_FORMAT, Snapshot, now};
 
@@ -66,6 +68,8 @@ pub async fn serve_snapshot(
                 unchanged: true,
                 ssids: vec![],
                 psks: vec![],
+                clients: vec![],
+                admins: vec![],
             });
         }
         shared.store.snapshot()
@@ -110,7 +114,16 @@ pub async fn serve_snapshot(
 
 /// Checks a fetched body and decides what to do with it.
 pub fn verify_snapshot(shared: &Shared, body: &[u8], signature: &str) -> Result<Snapshot> {
-    if !shared.keys.verify(body, signature) {
+    verify_with(
+        &shared.keys,
+        shared.cfg.sync_max_skew.as_secs(),
+        body,
+        signature,
+    )
+}
+
+fn verify_with(keys: &Keys, max_skew: u64, body: &[u8], signature: &str) -> Result<Snapshot> {
+    if !keys.verify(body, signature) {
         bail!("snapshot signature does not verify: the master keys of primary and replica differ");
     }
     let snap: Snapshot = serde_json::from_slice(body).context("snapshot is not valid JSON")?;
@@ -121,22 +134,35 @@ pub fn verify_snapshot(shared: &Shared, body: &[u8], signature: &str) -> Result<
         );
     }
     let skew = (now() - snap.generated_at).unsigned_abs();
-    if skew > shared.cfg.sync_max_skew.as_secs() {
+    if skew > max_skew {
         bail!(
-            "snapshot generated {skew}s away from this node's clock (limit {}s): check NTP on both hosts",
-            shared.cfg.sync_max_skew.as_secs()
+            "snapshot generated {skew}s away from this node's clock (limit {max_skew}s): check NTP on both hosts"
         );
     }
     Ok(snap)
 }
 
-async fn sync_once(shared: &Arc<Shared>, client: &reqwest::Client, base: &str) -> Result<bool> {
-    let (db_id, revision) = shared.store.version()?;
-    let url = format!("{base}/api/sync/snapshot?db={db_id}&rev={revision}");
+pub fn http_client() -> reqwest::Client {
+    // Integrity comes from the HMAC signature, so the primary's self-signed certificate is accepted.
+    reqwest::Client::builder()
+        .tls_danger_accept_invalid_certs(true)
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .expect("HTTP client")
+}
+
+async fn fetch(
+    client: &reqwest::Client,
+    keys: &Keys,
+    base: &str,
+    node: &str,
+    query: &str,
+) -> Result<(reqwest::StatusCode, Option<String>, Vec<u8>)> {
+    let url = format!("{base}/api/sync/snapshot{query}");
     let resp = client
         .get(&url)
-        .bearer_auth(shared.keys.sync_token())
-        .header(NODE_HEADER, &shared.cfg.node_name)
+        .bearer_auth(keys.sync_token())
+        .header(NODE_HEADER, node)
         .send()
         .await
         .with_context(|| format!("cannot reach primary at {base}"))?;
@@ -146,7 +172,49 @@ async fn sync_once(shared: &Arc<Shared>, client: &reqwest::Client, base: &str) -
         .get(SIGNATURE_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let body = resp.bytes().await?;
+    Ok((status, sig, resp.bytes().await?.to_vec()))
+}
+
+/// Proves a candidate master key is the primary's: the primary must accept its
+/// sync token and the returned snapshot must carry a valid signature.
+pub async fn check_key(cfg: &Config, keys: &Keys) -> Result<()> {
+    let base = cfg
+        .primary_url
+        .as_deref()
+        .context("EASYPSK_PRIMARY_URL is not set")?;
+    let (status, sig, body) = fetch(&http_client(), keys, base, &cfg.node_name, "").await?;
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        bail!("the primary rejected this key: it is not the primary's master key");
+    }
+    if !status.is_success() {
+        bail!(
+            "primary answered {status}: {}",
+            String::from_utf8_lossy(&body)
+                .chars()
+                .take(200)
+                .collect::<String>()
+        );
+    }
+    verify_with(
+        keys,
+        cfg.sync_max_skew.as_secs(),
+        &body,
+        sig.as_deref()
+            .context("primary response has no signature")?,
+    )?;
+    Ok(())
+}
+
+async fn sync_once(shared: &Arc<Shared>, client: &reqwest::Client, base: &str) -> Result<bool> {
+    let (db_id, revision) = shared.store.version()?;
+    let (status, sig, body) = fetch(
+        client,
+        &shared.keys,
+        base,
+        &shared.cfg.node_name,
+        &format!("?db={db_id}&rev={revision}"),
+    )
+    .await?;
     if !status.is_success() {
         bail!(
             "primary answered {status}: {}",
@@ -184,12 +252,7 @@ pub async fn run_replica(shared: Arc<Shared>) {
         .primary_url
         .clone()
         .expect("replica has a primary URL");
-    // Integrity comes from the HMAC signature, so the primary's self-signed certificate is accepted.
-    let client = reqwest::Client::builder()
-        .tls_danger_accept_invalid_certs(true)
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .expect("HTTP client");
+    let client = http_client();
     let mut interval = tokio::time::interval(shared.cfg.sync_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tracing::info!(primary = %base, every = ?shared.cfg.sync_interval, "replica sync started");

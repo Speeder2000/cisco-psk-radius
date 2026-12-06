@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: MIT
-//! Management UI and JSON API (HTTPS by default), plus `/healthz` and the sync endpoint.
+//! Management UI and JSON API (HTTPS by default), plus `/healthz`, the sync
+//! endpoint.
+//!
+//! Login uses a session cookie (HttpOnly, SameSite=Strict). Scripts may use
+//! HTTP Basic instead. Writes only accept JSON bodies, which a cross-site form
+//! cannot send without a CORS preflight.
 
 use anyhow::{Context, Result};
 use axum::extract::{ConnectInfo, Path, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, put};
-use axum::{Json, Router};
+use axum::routing::{get, post, put};
+use axum::{Extension, Json, Router};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -15,7 +20,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::config::Role;
+use crate::auth::{self, SESSION_COOKIE, SESSION_TTL_SECS};
+use crate::config::{Config, Role, parse_net};
 use crate::state::Shared;
 use crate::store::{PskFields, now};
 use crate::sync;
@@ -42,15 +48,28 @@ fn bad(msg: impl Into<String>) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, msg.into())
 }
 
+/// The logged-in admin, set by `require_admin`.
+#[derive(Clone)]
+struct Admin {
+    user: String,
+    token: Option<String>,
+}
+
 pub fn router(shared: Arc<Shared>) -> Router {
     let admin = Router::new()
-        .route("/", get(|| async { Html(UI) }))
         .route("/api/status", get(status))
         .route("/api/ssids", get(list_ssids).post(create_ssid))
         .route("/api/ssids/{id}", put(update_ssid).delete(delete_ssid))
         .route("/api/psks", get(list_psks).post(create_psk))
         .route("/api/psks/{id}", put(update_psk).delete(delete_psk))
+        .route("/api/clients", get(list_clients).post(create_client))
+        .route(
+            "/api/clients/{id}",
+            put(update_client).delete(delete_client),
+        )
         .route("/api/events", get(events))
+        .route("/api/account/password", post(change_password))
+        .route("/api/master-key/reveal", post(reveal_master_key))
         .route_layer(middleware::from_fn_with_state(
             shared.clone(),
             require_admin,
@@ -58,13 +77,18 @@ pub fn router(shared: Arc<Shared>) -> Router {
 
     Router::new()
         .merge(admin)
+        .route("/", get(|| async { Html(UI) }))
         .route("/healthz", get(healthz))
+        .route("/api/session", get(session_info))
+        .route("/api/setup", post(setup))
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
         .route("/api/sync/snapshot", get(sync::serve_snapshot))
         .layer(middleware::from_fn(security_headers))
         .with_state(shared)
 }
 
-async fn security_headers(req: Request, next: Next) -> Response {
+pub async fn security_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -84,23 +108,58 @@ async fn security_headers(req: Request, next: Next) -> Response {
     resp
 }
 
-/// HTTP Basic authentication against EASYPSK_ADMIN_USER / EASYPSK_ADMIN_PASSWORD.
-/// Writes only accept JSON bodies, which a cross-site form cannot send without a CORS preflight.
+// ---- sessions ----
+
+fn session_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == SESSION_COOKIE)
+        .map(|(_, v)| v.to_string())
+}
+
+fn session_cookie(shared: &Shared, token: &str, max_age: i64) -> String {
+    let secure = if shared.cfg.web_tls { "; Secure" } else { "" };
+    format!(
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
+    )
+}
+
+async fn check_password(shared: &Arc<Shared>, user: &str, password: &str) -> Result<bool> {
+    let Some(row) = shared.store.admin(user)? else {
+        // Spend comparable time for unknown users.
+        let _ = tokio::task::spawn_blocking(|| auth::hash_password("timing")).await;
+        return Ok(false);
+    };
+    let password = password.to_string();
+    Ok(tokio::task::spawn_blocking(move || auth::verify_password(&password, &row.pw_hash)).await?)
+}
+
 async fn require_admin(
     State(shared): State<Arc<Shared>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
-    let Some(password) = shared.cfg.admin_password.as_deref() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "The web UI is disabled: set EASYPSK_ADMIN_PASSWORD to enable it.",
-        )
-            .into_response();
-    };
-    let expected = format!("{}:{}", shared.cfg.admin_user, password);
-    let given = req
+    if let Some(token) = session_token(req.headers()) {
+        let user = shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch(&token);
+        if let Some(user) = user {
+            req.extensions_mut().insert(Admin {
+                user,
+                token: Some(token),
+            });
+            return next.run(req).await;
+        }
+    }
+    // HTTP Basic for scripts.
+    let basic = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -109,31 +168,255 @@ async fn require_admin(
             base64::engine::general_purpose::STANDARD
                 .decode(b.trim())
                 .ok()
-        });
-    match given {
-        Some(g) if subtle::ConstantTimeEq::ct_eq(g.as_slice(), expected.as_bytes()).into() => {
-            next.run(req).await
+        })
+        .and_then(|b| String::from_utf8(b).ok());
+    if let Some((user, password)) = basic.as_deref().and_then(|b| b.split_once(':')) {
+        let ip = peer.ip().to_canonical();
+        if shared
+            .throttle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .blocked(ip)
+        {
+            return ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed logins; wait 5 minutes".into(),
+            )
+            .into_response();
         }
-        Some(_) => {
-            tracing::warn!(%peer, "failed web UI login");
-            // Slow down password guessing.
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            unauthorized()
+        match check_password(&shared, user, password).await {
+            Ok(true) => {
+                shared
+                    .throttle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear(ip);
+                req.extensions_mut().insert(Admin {
+                    user: user.to_string(),
+                    token: None,
+                });
+                return next.run(req).await;
+            }
+            Ok(false) => {
+                tracing::warn!(%peer, user, "failed API login");
+                shared
+                    .throttle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .fail(ip);
+            }
+            Err(e) => return ApiError::from(e).into_response(),
         }
-        None => unauthorized(),
+    }
+    ApiError(StatusCode::UNAUTHORIZED, "login required".into()).into_response()
+}
+
+#[derive(Serialize)]
+struct SessionInfo {
+    authenticated: bool,
+    user: Option<String>,
+    setup_required: bool,
+    waiting_for_sync: bool,
+    role: Role,
+    node: String,
+}
+
+async fn session_info(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+) -> AppResult<Json<SessionInfo>> {
+    let user = session_token(&headers).and_then(|t| {
+        shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch(&t)
+    });
+    let no_admins = shared.store.admins()?.is_empty();
+    Ok(Json(SessionInfo {
+        authenticated: user.is_some(),
+        user,
+        setup_required: shared.cfg.role == Role::Primary && no_admins,
+        waiting_for_sync: shared.cfg.role == Role::Replica && no_admins,
+        role: shared.cfg.role,
+        node: shared.cfg.node_name.clone(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct Credentials {
+    username: String,
+    password: String,
+    #[serde(default)]
+    setup_code: String,
+}
+
+fn logged_in(shared: &Shared, user: &str) -> Response {
+    let token = shared
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .create(user);
+    (
+        [(
+            header::SET_COOKIE,
+            session_cookie(shared, &token, SESSION_TTL_SECS),
+        )],
+        Json(json!({ "user": user })),
+    )
+        .into_response()
+}
+
+/// First-time setup: creates the first admin. Requires the code from the log.
+async fn setup(
+    State(shared): State<Arc<Shared>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(c): Json<Credentials>,
+) -> AppResult<Response> {
+    if shared.cfg.role != Role::Primary {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "accounts are created on the primary and synced to replicas".into(),
+        ));
+    }
+    let ip = peer.ip().to_canonical();
+    if shared
+        .throttle
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .blocked(ip)
+    {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed attempts; wait 5 minutes".into(),
+        ));
+    }
+    let expected = shared
+        .setup_code
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(expected) = expected else {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "setup is already complete; log in instead".into(),
+        ));
+    };
+    if !auth::setup_code_matches(&expected, &c.setup_code) {
+        shared
+            .throttle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail(ip);
+        tracing::warn!(%peer, "wrong setup code");
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "wrong setup code: copy it from the container log".into(),
+        ));
+    }
+    let user = c.username.trim().to_string();
+    if !auth::valid_username(&user) {
+        return Err(bad("user name: 1 to 32 letters, digits or . _ - @"));
+    }
+    auth::check_new_password(&c.password).map_err(bad)?;
+    let pw = c.password.clone();
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&pw))
+        .await
+        .map_err(anyhow::Error::from)??;
+    shared
+        .store
+        .create_first_admin(&user, &hash)
+        .map_err(|e| ApiError(StatusCode::CONFLICT, format!("{e:#}")))?;
+    *shared.setup_code.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    tracing::info!(%peer, user, "first admin account created");
+    Ok(logged_in(&shared, &user))
+}
+
+async fn login(
+    State(shared): State<Arc<Shared>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(c): Json<Credentials>,
+) -> AppResult<Response> {
+    let ip = peer.ip().to_canonical();
+    if shared
+        .throttle
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .blocked(ip)
+    {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed logins; wait 5 minutes".into(),
+        ));
+    }
+    if check_password(&shared, c.username.trim(), &c.password).await? {
+        shared
+            .throttle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear(ip);
+        tracing::info!(%peer, user = c.username.trim(), "logged in");
+        Ok(logged_in(&shared, c.username.trim()))
+    } else {
+        shared
+            .throttle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail(ip);
+        tracing::warn!(%peer, user = c.username.trim(), "failed login");
+        Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "wrong user name or password".into(),
+        ))
     }
 }
 
-fn unauthorized() -> Response {
+async fn logout(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
+    if let Some(t) = session_token(&headers) {
+        shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&t);
+    }
     (
-        StatusCode::UNAUTHORIZED,
-        [(
-            header::WWW_AUTHENTICATE,
-            "Basic realm=\"EasyPSK RADIUS\", charset=\"UTF-8\"",
-        )],
-        "login required",
+        [(header::SET_COOKIE, session_cookie(&shared, "", 0))],
+        StatusCode::NO_CONTENT,
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct PasswordChange {
+    current: String,
+    new: String,
+}
+
+async fn change_password(
+    State(shared): State<Arc<Shared>>,
+    Extension(admin): Extension<Admin>,
+    Json(p): Json<PasswordChange>,
+) -> AppResult<StatusCode> {
+    writable(&shared)?;
+    if !check_password(&shared, &admin.user, &p.current).await? {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "current password is wrong".into(),
+        ));
+    }
+    auth::check_new_password(&p.new).map_err(bad)?;
+    let new = p.new.clone();
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&new))
+        .await
+        .map_err(anyhow::Error::from)??;
+    shared.store.set_admin_password(&admin.user, &hash)?;
+    shared
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .revoke_user(&admin.user, admin.token.as_deref());
+    tracing::info!(user = %admin.user, "password changed; other sessions ended");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn writable(shared: &Shared) -> AppResult<()> {
@@ -163,6 +446,7 @@ async fn healthz(State(shared): State<Arc<Shared>>) -> Response {
         "node": shared.cfg.node_name,
         "revision": cands.revision,
         "psks": cands.count(),
+        "controllers": cands.clients.len(),
         "sync": if shared.cfg.role == Role::Replica { Some(sync) } else { None },
     });
     (
@@ -194,6 +478,7 @@ async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
         "db_id": cands.db_id,
         "revision": cands.revision,
         "active_psks": cands.count(),
+        "controllers": cands.clients.len(),
         "decrypt_errors": cands.decrypt_errors,
         "primary_url": shared.cfg.primary_url,
         "sync": shared.sync.lock().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -201,7 +486,6 @@ async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
         "radius": {
             "auth_port": shared.cfg.auth_port,
             "acct_port": shared.cfg.acct_port,
-            "clients": shared.cfg.clients.iter().map(|c| c.net.to_string()).collect::<Vec<_>>(),
             "require_message_authenticator": shared.cfg.require_message_authenticator,
         },
     }))
@@ -219,13 +503,40 @@ async fn events(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
     Json(json!(ev))
 }
 
-// ---- SSIDs ----
-
 #[derive(Deserialize)]
-struct SsidInput {
-    name: Option<String>,
-    #[serde(default)]
-    description: String,
+struct Reveal {
+    password: String,
+}
+
+/// Shows the master key (to set up a replica) after the admin re-enters their password.
+async fn reveal_master_key(
+    State(shared): State<Arc<Shared>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(admin): Extension<Admin>,
+    Json(r): Json<Reveal>,
+) -> AppResult<Json<serde_json::Value>> {
+    let ip = peer.ip().to_canonical();
+    if shared
+        .throttle
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .blocked(ip)
+    {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed attempts; wait 5 minutes".into(),
+        ));
+    }
+    if !check_password(&shared, &admin.user, &r.password).await? {
+        shared
+            .throttle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail(ip);
+        return Err(ApiError(StatusCode::FORBIDDEN, "wrong password".into()));
+    }
+    tracing::warn!(user = %admin.user, %peer, "master key revealed in the web UI");
+    Ok(Json(json!({ "key": shared.keys.master_b64() })))
 }
 
 fn check_text(field: &str, v: &str, max: usize) -> AppResult<()> {
@@ -235,6 +546,115 @@ fn check_text(field: &str, v: &str, max: usize) -> AppResult<()> {
         )));
     }
     Ok(())
+}
+
+// ---- RADIUS clients (controllers) ----
+
+#[derive(Deserialize)]
+struct ClientInput {
+    cidr: String,
+    /// Required when creating; empty or absent on update keeps the current one.
+    secret: Option<String>,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Serialize)]
+struct ClientView {
+    id: i64,
+    cidr: String,
+    secret: Option<String>,
+    description: String,
+}
+
+async fn list_clients(State(shared): State<Arc<Shared>>) -> AppResult<Json<serde_json::Value>> {
+    let rows: Vec<ClientView> = shared
+        .store
+        .clients()?
+        .into_iter()
+        .map(|c| ClientView {
+            id: c.id,
+            secret: shared.keys.open(&c.secret_enc).ok(),
+            cidr: c.cidr,
+            description: c.description,
+        })
+        .collect();
+    Ok(Json(json!(rows)))
+}
+
+fn client_fields(
+    shared: &Shared,
+    inp: &ClientInput,
+    creating: bool,
+) -> AppResult<(String, Option<String>)> {
+    let net = parse_net(&inp.cidr).map_err(|e| bad(format!("{e:#}")))?;
+    check_text("description", &inp.description, 200)?;
+    let secret = inp.secret.as_deref().filter(|s| !s.is_empty());
+    match secret {
+        Some(s)
+            if s.len() < 12 || s.len() > 128 || !s.bytes().all(|b| (0x21..=0x7e).contains(&b)) =>
+        {
+            Err(bad(
+                "shared secret: 12 to 128 printable characters without spaces",
+            ))
+        }
+        None if creating => Err(bad("shared secret is required")),
+        s => Ok((net.to_string(), s.map(|s| shared.keys.seal(s)))),
+    }
+}
+
+async fn create_client(
+    State(shared): State<Arc<Shared>>,
+    Json(inp): Json<ClientInput>,
+) -> AppResult<Json<serde_json::Value>> {
+    writable(&shared)?;
+    let (cidr, sealed) = client_fields(&shared, &inp, true)?;
+    let id = shared
+        .store
+        .insert_client(&cidr, sealed.as_deref().expect("checked"), &inp.description)
+        .map_err(|e| bad(format!("{e:#}")))?;
+    shared.reload_async().await?;
+    tracing::info!(%cidr, "controller added");
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn update_client(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<i64>,
+    Json(inp): Json<ClientInput>,
+) -> AppResult<StatusCode> {
+    writable(&shared)?;
+    let (cidr, sealed) = client_fields(&shared, &inp, false)?;
+    if !shared
+        .store
+        .update_client(id, &cidr, sealed.as_deref(), &inp.description)
+        .map_err(|e| bad(format!("{e:#}")))?
+    {
+        return Err(ApiError(StatusCode::NOT_FOUND, "no such controller".into()));
+    }
+    shared.reload_async().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_client(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<i64>,
+) -> AppResult<StatusCode> {
+    writable(&shared)?;
+    if !shared.store.delete_client(id)? {
+        return Err(ApiError(StatusCode::NOT_FOUND, "no such controller".into()));
+    }
+    shared.reload_async().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- SSIDs ----
+
+#[derive(Deserialize)]
+struct SsidInput {
+    name: Option<String>,
+    #[serde(default)]
+    description: String,
 }
 
 async fn list_ssids(State(shared): State<Arc<Shared>>) -> AppResult<Json<serde_json::Value>> {
@@ -517,39 +937,59 @@ async fn delete_psk(
 // ---- serving ----
 
 /// Returns (cert.pem, key.pem) under `<data>/tls`, generating a self-signed pair on first start.
-fn ensure_cert(shared: &Shared) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
-    let dir = shared.cfg.data_dir.join("tls");
+fn ensure_cert(cfg: &Config) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let dir = cfg.data_dir.join("tls");
     let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
     if cert.exists() && key.exists() {
         return Ok((cert, key));
     }
-    let ck = rcgen::generate_simple_self_signed(shared.cfg.web_tls_names.clone())
+    let ck = rcgen::generate_simple_self_signed(cfg.web_tls_names.clone())
         .context("generating TLS certificate")?;
     std::fs::create_dir_all(&dir)?;
     std::fs::write(&cert, ck.cert.pem())?;
     crate::keys::write_private(&key, &ck.signing_key.serialize_pem())?;
-    tracing::info!(path = %cert.display(), names = ?shared.cfg.web_tls_names, "generated a self-signed web certificate (replace cert.pem/key.pem to use your own)");
+    tracing::info!(path = %cert.display(), names = ?cfg.web_tls_names, "generated a self-signed web certificate (replace cert.pem/key.pem to use your own)");
     Ok((cert, key))
 }
 
-pub async fn serve(shared: Arc<Shared>) -> Result<()> {
-    let addr = SocketAddr::new(shared.cfg.web_bind, shared.cfg.web_port);
-    let app = router(shared.clone()).into_make_service_with_connect_info::<SocketAddr>();
-    if shared.cfg.web_tls {
-        let (cert, key) = ensure_cert(&shared)?;
+/// Serves `app` on the configured web address until `shutdown` completes.
+pub async fn serve_app(
+    cfg: &Config,
+    app: Router,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let addr = SocketAddr::new(cfg.web_bind, cfg.web_port);
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
+    if cfg.web_tls {
+        let (cert, key) = ensure_cert(cfg)?;
         let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
             .await
             .context("loading TLS certificate")?;
+        let handle = axum_server::Handle::new();
+        let h = handle.clone();
+        tokio::spawn(async move {
+            shutdown.await;
+            h.shutdown();
+        });
         tracing::info!(%addr, "web UI listening (HTTPS)");
-        axum_server::bind_rustls(addr, tls).serve(app).await?;
+        axum_server::bind_rustls(addr, tls)
+            .handle(handle)
+            .serve(app)
+            .await?;
     } else {
         tracing::info!(%addr, "web UI listening (plain HTTP: keep it on a management network)");
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("binding {addr}"))?;
-        axum::serve(listener, app).await?;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await?;
     }
     Ok(())
+}
+
+pub async fn serve(shared: Arc<Shared>) -> Result<()> {
+    serve_app(&shared.cfg, router(shared.clone()), std::future::pending()).await
 }
 
 #[cfg(test)]
@@ -577,5 +1017,16 @@ mod tests {
         assert!(valid_segment("udn", "123").is_ok());
         assert!(valid_segment("udn", "x").is_err());
         assert!(valid_segment("acl", "x").is_err());
+    }
+
+    #[test]
+    fn cookie_parsing() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            HeaderValue::from_static("a=1; easypsk_session=abc123; b=2"),
+        );
+        assert_eq!(session_token(&h).as_deref(), Some("abc123"));
+        assert_eq!(session_token(&HeaderMap::new()), None);
     }
 }

@@ -42,20 +42,85 @@
   .stats { display: flex; flex-wrap: wrap; gap: 8px 28px; }
   .stats div b { display: block; font-size: 18px; }
   .stats div span { color: var(--muted); font-size: 12px; }
+  #authBox { max-width: 420px; margin: 60px auto; }
+  #authBox form { display: grid; gap: 12px; }
+  .code { font-family: ui-monospace, monospace; font-size: 18px; letter-spacing: 1px; user-select: all; }
+  header .user { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <header>
   <h1>EasyPSK RADIUS</h1>
   <span class="meta" id="hdr"></span>
+  <span class="user" id="userBox" hidden><span class="muted" id="userName"></span><button id="pwBtn">Change password</button><button id="logoutBtn">Log out</button></span>
 </header>
-<main>
+
+<section id="authBox" hidden>
+  <form id="setupForm" hidden>
+    <h2>First-time setup</h2>
+    <p class="muted" style="margin:0">Create the admin account. The setup code is printed in this container's log (Unraid: Docker tab → container icon → Logs; elsewhere: <code>docker logs easypsk-radius</code>).</p>
+    <label>Setup code<input name="setup_code" class="secret" autocomplete="off" required></label>
+    <label>User name<input name="username" value="admin" autocomplete="username" required></label>
+    <label>Password (at least 10 characters)<input name="password" type="password" autocomplete="new-password" required minlength="10"></label>
+    <label>Repeat password<input name="password2" type="password" autocomplete="new-password" required minlength="10"></label>
+    <button class="primary">Create account</button>
+  </form>
+  <form id="loginForm" hidden>
+    <h2>Log in</h2>
+    <label>User name<input name="username" autocomplete="username" required></label>
+    <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="primary">Log in</button>
+  </form>
+  <div id="waitBox" hidden>
+    <h2>Waiting for the primary</h2>
+    <p class="muted">This replica has not received any admin account from the primary yet. Check the container log: it needs <code>EASYPSK_PRIMARY_URL</code> pointing at the primary, and the primary must be reachable. Accounts are created on the primary and synced here.</p>
+  </div>
+</section>
+
+<main id="app" hidden>
   <div id="banner"></div>
 
   <section>
     <h2>Status</h2>
     <div class="stats" id="stats"></div>
     <div id="replicas" style="margin-top:12px"></div>
+    <div id="pairBox" class="primary-only" style="margin-top:12px">
+      <form class="row" id="revealForm">
+        <span class="muted">New replica? It asks for this node's master key on first start.</span>
+        <input name="password" type="password" autocomplete="current-password" placeholder="your password" required style="width:180px">
+        <button>Show master key</button>
+      </form>
+      <div id="keyOut" hidden style="margin-top:10px">
+        <div class="row"><span class="code" id="keyText"></span><button type="button" id="keyCopy">Copy</button><button type="button" id="keyHide">Hide</button></div>
+        <p class="muted" style="margin:6px 0 0">Paste it into the replica's web UI (set EASYPSK_ROLE=replica and EASYPSK_PRIMARY_URL first). Anyone with this key can read all PSKs: don't store it anywhere else except an offline backup.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="pwSection" hidden>
+    <h2>Change password</h2>
+    <form class="grid" id="pwForm">
+      <label>Current password<input name="current" type="password" autocomplete="current-password" required></label>
+      <label>New password (at least 10 characters)<input name="new" type="password" autocomplete="new-password" required minlength="10"></label>
+      <label>Repeat new password<input name="new2" type="password" autocomplete="new-password" required minlength="10"></label>
+      <div class="row"><button class="primary">Change password</button><button type="button" id="pwCancel">Cancel</button></div>
+    </form>
+  </section>
+
+  <section>
+    <h2>Controllers (RADIUS clients)</h2>
+    <p class="muted" style="margin-top:0">The wireless controllers (WLC management or wireless management interface addresses) allowed to send RADIUS requests, each with its shared secret. They are stored encrypted and synced to replicas, so give the controller the same secret for every RADIUS server.</p>
+    <table><thead><tr><th>Address / network</th><th>Description</th><th>Shared secret</th><th></th></tr></thead><tbody id="clients"></tbody></table>
+    <form class="grid writes" id="clientForm" style="margin-top:12px">
+      <input type="hidden" name="client_id">
+      <label>IP address or CIDR<input name="cidr" placeholder="10.0.0.5 or 10.0.0.0/24" required></label>
+      <label>Shared secret (12–128 characters)
+        <div class="row" style="flex-wrap:nowrap"><input name="secret" class="secret" maxlength="128" autocomplete="off"><button type="button" id="genSecret" title="Generate">⟳</button></div>
+      </label>
+      <label>Description<input name="description" maxlength="200"></label>
+      <div class="row"><button class="primary" id="clientSubmit">Add controller</button><button type="button" id="clientCancel" hidden>Cancel</button></div>
+    </form>
   </section>
 
   <section>
@@ -96,7 +161,7 @@
       <div class="row">
         <select id="filterSsid" style="width:180px"><option value="">All SSIDs</option></select>
         <input id="filterText" placeholder="Filter…" style="width:180px">
-        <label class="row" style="flex-direction:row;align-items:center"><input type="checkbox" id="reveal" style="width:auto"> Show passphrases</label>
+        <label class="row" style="flex-direction:row;align-items:center"><input type="checkbox" id="reveal" style="width:auto"> Show passphrases and secrets</label>
       </div>
     </div>
     <table>
@@ -117,7 +182,7 @@
 
 <script>
 "use strict";
-let state = { status: null, ssids: [], psks: [] };
+let state = { status: null, ssids: [], psks: [], clients: [], session: null };
 const $ = (s) => document.querySelector(s);
 
 function el(tag, props = {}, ...children) {
@@ -147,6 +212,7 @@ async function api(path, opts = {}) {
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
   if (r.status === 204) return null;
+  if (r.status === 401 && !path.startsWith("/api/login")) { showAuth(); throw new Error("Please log in"); }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || r.statusText);
   return data;
@@ -175,7 +241,7 @@ function renderStatus() {
   stats.replaceChildren(
     el("div", {}, el("b", {}, s.active_psks), el("span", {}, "active PSKs loaded")),
     el("div", {}, el("b", {}, s.revision), el("span", {}, "data revision")),
-    el("div", {}, el("b", {}, s.radius.clients.join(", ") || "none"), el("span", {}, "allowed controllers")),
+    el("div", { class: s.controllers ? "" : "bad" }, el("b", {}, s.controllers), el("span", {}, s.controllers ? "controllers" : "controllers: add one below")),
     el("div", {}, el("b", {}, `${s.radius.auth_port}/${s.radius.acct_port || "off"}`), el("span", {}, "RADIUS auth/acct ports")),
   );
   if (s.decrypt_errors) stats.append(el("div", { class: "bad" }, el("b", {}, s.decrypt_errors), el("span", {}, "PSKs that cannot be decrypted (wrong master key)")));
@@ -204,6 +270,8 @@ function renderStatus() {
       : el("p", { class: "warn" }, "No replica has polled this primary since it started."));
   }
   document.querySelectorAll(".writes button, .writes input, .writes select").forEach((e) => (e.disabled = isReplica()));
+  document.querySelectorAll(".primary-only").forEach((e) => (e.hidden = isReplica()));
+  $("#pwBtn").hidden = isReplica();
 }
 
 function renderSsids() {
@@ -258,6 +326,7 @@ function renderPsks() {
 }
 
 async function loadEvents() {
+  if (!state.session || !state.session.authenticated) return;
   try {
     const ev = await api("/api/events");
     $("#events").replaceChildren(...ev.slice(0, 100).map((e) => el("tr", {},
@@ -270,12 +339,153 @@ async function loadEvents() {
   } catch (e) { /* keep last view */ }
 }
 
+function renderClients() {
+  const reveal = $("#reveal").checked;
+  $("#clients").replaceChildren(...state.clients.map((c) =>
+    el("tr", {},
+      el("td", {}, el("b", {}, c.cidr)),
+      el("td", {}, c.description || ""),
+      el("td", { class: "secret" }, c.secret == null ? el("span", { class: "bad" }, "undecryptable") : reveal ? c.secret : "••••••••",
+        el("button", { style: "margin-left:6px;padding:1px 6px", title: "Copy", onclick: () => navigator.clipboard.writeText(c.secret || "").then(() => toast("Copied")) }, "⧉")),
+      el("td", {}, el("div", { class: "row" },
+        el("button", { disabled: isReplica(), onclick: () => editClient(c) }, "Edit"),
+        el("button", { class: "danger", disabled: isReplica(), onclick: () => delClient(c) }, "Delete"))))));
+  if (!state.clients.length) $("#clients").append(el("tr", {}, el("td", { colSpan: 4, class: "bad" }, "No controllers yet: RADIUS requests are ignored until you add one.")));
+}
+
 async function loadAll() {
   try {
-    [state.status, state.ssids, state.psks] = await Promise.all([api("/api/status"), api("/api/ssids"), api("/api/psks")]);
-    renderStatus(); renderSsids(); renderPsks();
-  } catch (e) { toast(e.message, true); }
+    [state.status, state.ssids, state.psks, state.clients] = await Promise.all([api("/api/status"), api("/api/ssids"), api("/api/psks"), api("/api/clients")]);
+    renderStatus(); renderSsids(); renderPsks(); renderClients();
+  } catch (e) { if (state.session && state.session.authenticated) toast(e.message, true); }
 }
+
+async function delClient(c) {
+  if (!confirm(`Remove controller ${c.cidr}? Its RADIUS requests will be ignored.`)) return;
+  try { await api(`/api/clients/${c.id}`, { method: "DELETE" }); toast("Controller removed"); loadAll(); } catch (e) { toast(e.message, true); }
+}
+
+function resetClientForm() {
+  const f = $("#clientForm");
+  f.reset();
+  f.client_id.value = "";
+  f.secret.placeholder = "";
+  $("#clientSubmit").textContent = "Add controller";
+  $("#clientCancel").hidden = true;
+}
+
+function editClient(c) {
+  const f = $("#clientForm");
+  f.client_id.value = c.id;
+  f.cidr.value = c.cidr;
+  f.description.value = c.description;
+  f.secret.value = "";
+  f.secret.placeholder = "leave empty to keep the current secret";
+  $("#clientSubmit").textContent = "Save";
+  $("#clientCancel").hidden = false;
+  f.scrollIntoView({ behavior: "smooth" });
+}
+
+function randomString(alphabet, n) {
+  const buf = new Uint32Array(n);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (x) => alphabet[x % alphabet.length]).join("");
+}
+
+// ---- session ----
+
+function showAuth() {
+  state.session = { authenticated: false };
+  refreshSession();
+}
+
+async function refreshSession() {
+  let s;
+  try { s = await (await fetch("/api/session")).json(); } catch (e) { toast("Cannot reach the server", true); return; }
+  state.session = s;
+  $("#hdr").textContent = `${s.node} · ${s.role}`;
+  const authed = s.authenticated;
+  $("#app").hidden = !authed;
+  $("#userBox").hidden = !authed;
+  $("#authBox").hidden = authed;
+  $("#setupForm").hidden = !s.setup_required;
+  $("#waitBox").hidden = !s.waiting_for_sync;
+  $("#loginForm").hidden = s.setup_required || s.waiting_for_sync;
+  if (authed) {
+    $("#userName").textContent = s.user;
+    loadAll(); loadEvents();
+  }
+}
+
+$("#setupForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  if (f.password.value !== f.password2.value) return toast("The passwords do not match", true);
+  try {
+    await api("/api/setup", { method: "POST", body: { setup_code: f.setup_code.value, username: f.username.value, password: f.password.value } });
+    f.reset(); toast("Account created"); refreshSession();
+  } catch (e) { toast(e.message, true); }
+});
+
+$("#loginForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  try {
+    await api("/api/login", { method: "POST", body: { username: f.username.value, password: f.password.value } });
+    f.password.value = ""; refreshSession();
+  } catch (e) { toast(e.message, true); }
+});
+
+$("#logoutBtn").addEventListener("click", async () => {
+  await fetch("/api/logout", { method: "POST" }).catch(() => {});
+  state.psks = []; state.clients = [];
+  $("#psks").replaceChildren(); $("#clients").replaceChildren(); hideKey();
+  refreshSession();
+});
+
+$("#pwBtn").addEventListener("click", () => { $("#pwSection").hidden = false; $("#pwSection").scrollIntoView({ behavior: "smooth" }); });
+$("#pwCancel").addEventListener("click", () => { $("#pwForm").reset(); $("#pwSection").hidden = true; });
+$("#pwForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  if (f.new.value !== f.new2.value) return toast("The new passwords do not match", true);
+  try {
+    await api("/api/account/password", { method: "POST", body: { current: f.current.value, new: f.new.value } });
+    f.reset(); $("#pwSection").hidden = true; toast("Password changed; other sessions were logged out");
+  } catch (e) { toast(e.message, true); }
+});
+
+function hideKey() { $("#keyText").textContent = ""; $("#keyOut").hidden = true; }
+$("#revealForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  try {
+    const r = await api("/api/master-key/reveal", { method: "POST", body: { password: f.password.value } });
+    f.reset();
+    $("#keyText").textContent = r.key;
+    $("#keyOut").hidden = false;
+    clearTimeout(hideKey.timer);
+    hideKey.timer = setTimeout(hideKey, 120000);
+  } catch (e) { toast(e.message, true); }
+});
+$("#keyCopy").addEventListener("click", () => navigator.clipboard.writeText($("#keyText").textContent).then(() => toast("Copied")));
+$("#keyHide").addEventListener("click", hideKey);
+
+$("#genSecret").addEventListener("click", () => {
+  $("#clientForm").secret.value = randomString("abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789", 32);
+});
+$("#clientCancel").addEventListener("click", resetClientForm);
+$("#clientForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  const body = { cidr: f.cidr.value.trim(), secret: f.secret.value || null, description: f.description.value };
+  try {
+    if (f.client_id.value) await api(`/api/clients/${f.client_id.value}`, { method: "PUT", body });
+    else await api("/api/clients", { method: "POST", body });
+    toast(f.client_id.value ? "Controller saved" : "Controller added");
+    resetClientForm(); loadAll();
+  } catch (e) { toast(e.message, true); }
+});
 
 async function delSsid(s, n) {
   if (!confirm(`Delete SSID "${s.name}"` + (n ? ` and its ${n} PSK(s)?` : "?"))) return;
@@ -330,7 +540,7 @@ $("#gen").addEventListener("click", () => { $("#pskForm").passphrase.value = gen
 $("#pskCancel").addEventListener("click", resetPskForm);
 $("#filterSsid").addEventListener("change", renderPsks);
 $("#filterText").addEventListener("input", renderPsks);
-$("#reveal").addEventListener("change", renderPsks);
+$("#reveal").addEventListener("change", () => { renderPsks(); renderClients(); });
 
 $("#ssidForm").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -363,10 +573,9 @@ $("#pskForm").addEventListener("submit", async (ev) => {
   } catch (e) { toast(e.message, true); }
 });
 
-loadAll();
-loadEvents();
+refreshSession();
 setInterval(loadEvents, 5000);
-setInterval(loadAll, 30000);
+setInterval(() => { if (state.session && state.session.authenticated) loadAll(); }, 30000);
 </script>
 </body>
 </html>

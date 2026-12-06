@@ -12,7 +12,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::config::Config;
+use crate::auth::{Sessions, Throttle};
+use crate::config::{Config, RadiusClient, Role, lookup_secret, parse_net};
 use crate::keys::Keys;
 use crate::store::{Store, now};
 use crate::wpa::{Handshake, Pmk, derive_pmk};
@@ -54,6 +55,8 @@ impl Candidate {
 #[derive(Default)]
 pub struct Candidates {
     pub by_ssid: HashMap<String, Vec<Arc<Candidate>>>,
+    /// Controllers allowed to send RADIUS, with their decrypted shared secrets.
+    pub clients: Vec<RadiusClient>,
     pub db_id: String,
     pub revision: i64,
     pub decrypt_errors: usize,
@@ -119,6 +122,10 @@ pub struct Shared {
     pub sync: Mutex<SyncStatus>,
     pub replicas: Mutex<HashMap<String, ReplicaSeen>>,
     pub started_at: i64,
+    pub sessions: Mutex<Sessions>,
+    pub throttle: Mutex<Throttle>,
+    /// Present while no admin account exists (primary only).
+    pub setup_code: Mutex<Option<String>>,
 }
 
 const MAX_EVENTS: usize = 500;
@@ -136,7 +143,71 @@ impl Shared {
             sync: Mutex::new(SyncStatus::default()),
             replicas: Mutex::new(HashMap::new()),
             started_at: now(),
+            sessions: Mutex::new(Sessions::default()),
+            throttle: Mutex::new(Throttle::default()),
+            setup_code: Mutex::new(None),
         }
+    }
+
+    /// The shared secret for a RADIUS source address, if it is an allowed controller.
+    pub fn client_secret(&self, ip: std::net::IpAddr) -> Option<Vec<u8>> {
+        lookup_secret(&self.candidates().clients, ip).map(<[u8]>::to_vec)
+    }
+
+    /// First-start work on a primary: imports controllers and the first admin from
+    /// the optional EASYPSK_* variables, or prints a setup code for the web UI.
+    pub fn bootstrap(&self) -> Result<()> {
+        if self.cfg.role != Role::Primary {
+            if self.cfg.bootstrap_admin_password.is_some() || !self.cfg.bootstrap_clients.is_empty()
+            {
+                tracing::warn!(
+                    "EASYPSK_ADMIN_PASSWORD and EASYPSK_RADIUS_* are ignored on a replica: accounts and controllers come from the primary; remove them"
+                );
+            }
+            return Ok(());
+        }
+        if !self.cfg.bootstrap_clients.is_empty() {
+            if self.store.clients()?.is_empty() {
+                for c in &self.cfg.bootstrap_clients {
+                    let secret = String::from_utf8_lossy(&c.secret);
+                    self.store.insert_client(
+                        &c.net.to_string(),
+                        &self.keys.seal(&secret),
+                        "imported from EASYPSK_RADIUS_CLIENTS",
+                    )?;
+                }
+                tracing::warn!(
+                    count = self.cfg.bootstrap_clients.len(),
+                    "imported controllers from EASYPSK_RADIUS_CLIENTS/SECRET into the database; manage them in the web UI and remove the variables"
+                );
+            } else {
+                tracing::warn!(
+                    "EASYPSK_RADIUS_CLIENTS/SECRET are ignored: controllers are managed in the web UI; remove the variables"
+                );
+            }
+        }
+        if self.store.admins()?.is_empty() {
+            if let Some(pw) = &self.cfg.bootstrap_admin_password {
+                crate::auth::check_new_password(pw).map_err(anyhow::Error::msg)?;
+                self.store.create_first_admin(
+                    &self.cfg.bootstrap_admin_user,
+                    &crate::auth::hash_password(pw)?,
+                )?;
+                tracing::warn!(user = %self.cfg.bootstrap_admin_user, "created the web admin from EASYPSK_ADMIN_PASSWORD; remove the variable (change the password in the web UI)");
+            } else {
+                let code = crate::auth::new_setup_code();
+                tracing::warn!("no web admin yet: open the web UI and enter setup code {code}");
+                *self.setup_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(code);
+            }
+        } else if self.cfg.bootstrap_admin_password.is_some() {
+            tracing::warn!(
+                "EASYPSK_ADMIN_PASSWORD is ignored: the admin account is in the database; remove the variable"
+            );
+        }
+        if self.store.clients()?.is_empty() {
+            tracing::warn!("no RADIUS controllers configured yet: add your WLC in the web UI");
+        }
+        Ok(())
     }
 
     pub fn candidates(&self) -> Arc<Candidates> {
@@ -204,13 +275,32 @@ impl Shared {
         for (ssid, c) in derived {
             by_ssid.entry(ssid).or_default().push(Arc::new(c));
         }
+        let mut clients = Vec::new();
+        for c in self.store.clients()? {
+            match (parse_net(&c.cidr), self.keys.open(&c.secret_enc)) {
+                (Ok(net), Ok(secret)) => clients.push(RadiusClient {
+                    net,
+                    secret: secret.into_bytes(),
+                }),
+                (Err(e), _) | (_, Err(e)) => {
+                    decrypt_errors += 1;
+                    tracing::error!(controller = %c.cidr, "skipping controller: {e:#}");
+                }
+            }
+        }
         let next = Candidates {
             by_ssid,
+            clients,
             db_id,
             revision,
             decrypt_errors,
         };
-        tracing::info!(revision, psks = next.count(), "loaded PSKs");
+        tracing::info!(
+            revision,
+            psks = next.count(),
+            controllers = next.clients.len(),
+            "loaded PSKs"
+        );
         *self.candidates.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
         Ok(())
     }

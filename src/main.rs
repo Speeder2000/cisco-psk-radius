@@ -2,9 +2,11 @@
 //! EasyPSK RADIUS: a RADIUS server for Cisco Catalyst EasyPSK, with a web UI
 //! and primary/replica redundancy, in one container.
 
+mod auth;
 mod config;
 mod easypsk;
 mod keys;
+mod keysetup;
 mod radius;
 mod server;
 mod sim;
@@ -25,7 +27,7 @@ easypsk: RADIUS server for Cisco Catalyst EasyPSK
 
 USAGE:
   easypsk [serve]          run the server (configured by EASYPSK_* environment variables)
-  easypsk show-key         print this node's master key (to configure a replica)
+  easypsk show-key         print this node's master key (for a replica, or an offline backup)
   easypsk gen-key          print a new random master key
   easypsk healthcheck      exit 0 if the local server is healthy (Docker HEALTHCHECK)
   easypsk simulate --server HOST[:PORT] --secret SECRET --ssid SSID --passphrase PASSPHRASE
@@ -125,23 +127,24 @@ fn serve() -> Result<()> {
         role = ?cfg.role,
         node = %cfg.node_name,
         data = %cfg.data_dir.display(),
-        clients = ?cfg.clients,
         "starting"
     );
-    if cfg.admin_password.is_none() {
-        tracing::warn!(
-            "EASYPSK_ADMIN_PASSWORD is not set: the web UI is disabled (RADIUS and sync still work)"
-        );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    if cfg.role == Role::Replica
+        && !keys::master_key_path(&cfg).exists()
+        && cfg.master_key.is_none()
+    {
+        rt.block_on(keysetup::wait_for_master_key(&cfg))?;
     }
 
     let keys = keys::Keys::load(&cfg)?;
     let store = store::Store::open(&cfg.data_dir.join("easypsk.db"))?;
     let shared = Arc::new(Shared::new(cfg, store, keys));
+    shared.bootstrap()?;
     shared.reload()?;
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
     rt.block_on(run(shared))
 }
 
