@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT
+//! Primary → replica replication.
+//!
+//! The replica polls `GET /api/sync/snapshot` on the primary. The primary signs
+//! every response body with an HMAC key derived from the shared master key, and
+//! the replica applies only bodies whose signature verifies and whose
+//! `generated_at` is recent. That gives integrity without needing a trusted TLS
+//! certificate between the nodes. Passphrases inside are AES-GCM sealed. The
+//! replica keeps its copy in its own SQLite file, so it keeps answering RADIUS
+//! with the last good data while the primary is down, including across restarts.
+
+use anyhow::{Context, Result, anyhow, bail};
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use crate::state::{ReplicaSeen, Shared};
+use crate::store::{SNAPSHOT_FORMAT, Snapshot, now};
+
+pub const SIGNATURE_HEADER: &str = "x-easypsk-signature";
+pub const NODE_HEADER: &str = "x-easypsk-node";
+
+#[derive(Deserialize)]
+pub struct SnapshotQuery {
+    db: Option<String>,
+    rev: Option<i64>,
+}
+
+/// Primary side: `GET /api/sync/snapshot?db=<db_id>&rev=<revision>`.
+pub async fn serve_snapshot(
+    State(shared): State<Arc<Shared>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<SnapshotQuery>,
+) -> Response {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let authorized = token.is_some_and(|t| {
+        subtle::ConstantTimeEq::ct_eq(t.as_bytes(), shared.keys.sync_token().as_bytes()).into()
+    });
+    if !authorized {
+        tracing::warn!(%peer, "rejected snapshot request with a wrong sync token (different master key?)");
+        return (
+            StatusCode::UNAUTHORIZED,
+            "bad sync token: the replica's master key differs from the primary's",
+        )
+            .into_response();
+    }
+    if shared.cfg.role != crate::config::Role::Primary {
+        return (StatusCode::CONFLICT, "this node is a replica").into_response();
+    }
+
+    let result = (|| -> Result<Snapshot> {
+        let (db_id, revision) = shared.store.version()?;
+        if q.db.as_deref() == Some(db_id.as_str()) && q.rev == Some(revision) {
+            return Ok(Snapshot {
+                format: SNAPSHOT_FORMAT,
+                db_id,
+                revision,
+                generated_at: now(),
+                unchanged: true,
+                ssids: vec![],
+                psks: vec![],
+            });
+        }
+        shared.store.snapshot()
+    })();
+    let snap = match result {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+    };
+
+    let node = headers
+        .get(NODE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("replica")
+        .chars()
+        .take(64)
+        .collect::<String>();
+    shared
+        .replicas
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            format!("{node}@{}", peer.ip()),
+            ReplicaSeen {
+                node,
+                addr: peer.ip().to_canonical().to_string(),
+                at: now(),
+                revision: q.rev.unwrap_or(-1),
+            },
+        );
+
+    let body = serde_json::to_vec(&snap).expect("snapshot serializes");
+    let sig = shared.keys.sign(&body);
+    (
+        [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::HeaderName::from_static(SIGNATURE_HEADER), sig),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// Checks a fetched body and decides what to do with it.
+pub fn verify_snapshot(shared: &Shared, body: &[u8], signature: &str) -> Result<Snapshot> {
+    if !shared.keys.verify(body, signature) {
+        bail!("snapshot signature does not verify: the master keys of primary and replica differ");
+    }
+    let snap: Snapshot = serde_json::from_slice(body).context("snapshot is not valid JSON")?;
+    if snap.format != SNAPSHOT_FORMAT {
+        bail!(
+            "snapshot format {} is not supported by this version (expected {SNAPSHOT_FORMAT}); upgrade both nodes",
+            snap.format
+        );
+    }
+    let skew = (now() - snap.generated_at).unsigned_abs();
+    if skew > shared.cfg.sync_max_skew.as_secs() {
+        bail!(
+            "snapshot generated {skew}s away from this node's clock (limit {}s): check NTP on both hosts",
+            shared.cfg.sync_max_skew.as_secs()
+        );
+    }
+    Ok(snap)
+}
+
+async fn sync_once(shared: &Arc<Shared>, client: &reqwest::Client, base: &str) -> Result<bool> {
+    let (db_id, revision) = shared.store.version()?;
+    let url = format!("{base}/api/sync/snapshot?db={db_id}&rev={revision}");
+    let resp = client
+        .get(&url)
+        .bearer_auth(shared.keys.sync_token())
+        .header(NODE_HEADER, &shared.cfg.node_name)
+        .send()
+        .await
+        .with_context(|| format!("cannot reach primary at {base}"))?;
+    let status = resp.status();
+    let sig = resp
+        .headers()
+        .get(SIGNATURE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = resp.bytes().await?;
+    if !status.is_success() {
+        bail!(
+            "primary answered {status}: {}",
+            String::from_utf8_lossy(&body)
+                .chars()
+                .take(200)
+                .collect::<String>()
+        );
+    }
+    let sig = sig.ok_or_else(|| anyhow!("primary response has no signature"))?;
+    let snap = verify_snapshot(shared, &body, &sig)?;
+
+    if snap.unchanged {
+        if snap.db_id != db_id || snap.revision != revision {
+            bail!("primary said unchanged but reports a different version");
+        }
+        return Ok(false);
+    }
+    if snap.db_id == db_id && snap.revision == revision {
+        return Ok(false);
+    }
+    let shared2 = shared.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        shared2.store.apply_snapshot(&snap)?;
+        shared2.reload()
+    })
+    .await??;
+    Ok(true)
+}
+
+/// Replica side: poll the primary forever.
+pub async fn run_replica(shared: Arc<Shared>) {
+    let base = shared
+        .cfg
+        .primary_url
+        .clone()
+        .expect("replica has a primary URL");
+    // Integrity comes from the HMAC signature, so the primary's self-signed certificate is accepted.
+    let client = reqwest::Client::builder()
+        .tls_danger_accept_invalid_certs(true)
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .expect("HTTP client");
+    let mut interval = tokio::time::interval(shared.cfg.sync_interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tracing::info!(primary = %base, every = ?shared.cfg.sync_interval, "replica sync started");
+    loop {
+        interval.tick().await;
+        let t = now();
+        let result = sync_once(&shared, &client, &base).await;
+        let mut st = shared.sync.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_attempt = Some(t);
+        match result {
+            Ok(changed) => {
+                if st.last_error.take().is_some() {
+                    tracing::info!("sync with primary recovered");
+                }
+                st.last_success = Some(t);
+                if changed {
+                    st.last_change = Some(t);
+                    tracing::info!("applied a new snapshot from the primary");
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if st.last_error.as_deref() != Some(msg.as_str()) {
+                    tracing::warn!(
+                        "sync with primary failed (still serving the last good copy): {msg}"
+                    );
+                }
+                st.last_error = Some(msg);
+            }
+        }
+    }
+}

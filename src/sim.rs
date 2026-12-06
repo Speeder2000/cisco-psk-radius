@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT
+//! A controller simulator: builds an EasyPSK Access-Request the way a Catalyst
+//! WLC does, for tests and for `easypsk simulate` (checking a deployment
+//! without a real controller or client).
+
+use anyhow::{Context, Result, bail};
+use std::net::{ToSocketAddrs, UdpSocket};
+use std::time::Duration;
+
+use crate::easypsk::format_mac;
+use crate::radius::{
+    self, Packet, cisco_vsa, encode_request, hide_password, response_authenticator_ok,
+};
+use crate::wpa::{MacAddr, MicAlgo, compute_mic, derive_kck, derive_pmk};
+
+/// RSN IE a WPA2-PSK/CCMP client puts in message 2.
+const RSN_IE: [u8; 22] = [
+    0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00,
+    0x00, 0x0f, 0xac, 0x02, 0x00, 0x00,
+];
+
+#[derive(Debug, Clone)]
+pub struct SimRequest {
+    pub ssid: String,
+    pub passphrase: String,
+    pub client_mac: MacAddr,
+    pub bssid: MacAddr,
+    pub anonce: [u8; 32],
+    pub snonce: [u8; 32],
+    pub include_wlan_ssid: bool,
+    pub include_user_password: bool,
+    pub split_eapol_at: Option<usize>,
+    pub omit: Option<&'static str>,
+    pub corrupt_eapol: bool,
+}
+
+impl SimRequest {
+    pub fn new(ssid: &str, passphrase: &str) -> Self {
+        Self {
+            ssid: ssid.into(),
+            passphrase: passphrase.into(),
+            client_mac: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+            bssid: [0x34, 0x5d, 0xa8, 0x0b, 0xb3, 0x61],
+            anonce: rand::random(),
+            snonce: rand::random(),
+            include_wlan_ssid: true,
+            include_user_password: true,
+            split_eapol_at: None,
+            omit: None,
+            corrupt_eapol: false,
+        }
+    }
+}
+
+/// EAPOL-Key message 2 (RSN, descriptor version 2), MIC computed with the passphrase.
+pub fn build_m2(s: &SimRequest) -> Vec<u8> {
+    let mut body = vec![0x02]; // descriptor type RSN
+    body.extend_from_slice(&0x010au16.to_be_bytes()); // pairwise | MIC | version 2
+    body.extend_from_slice(&0u16.to_be_bytes()); // key length
+    body.extend_from_slice(&1u64.to_be_bytes()); // replay counter
+    body.extend_from_slice(&s.snonce);
+    body.extend_from_slice(&[0u8; 16 + 8 + 8]); // IV, RSC, ID
+    body.extend_from_slice(&[0u8; 16]); // MIC placeholder
+    body.extend_from_slice(&(RSN_IE.len() as u16).to_be_bytes());
+    body.extend_from_slice(&RSN_IE);
+
+    let mut frame = vec![0x01, 0x03];
+    frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    frame.extend_from_slice(&body);
+
+    let pmk = derive_pmk(&s.passphrase, s.ssid.as_bytes());
+    let kck = derive_kck(&pmk, &s.bssid, &s.client_mac, &s.anonce, &s.snonce);
+    let mic = compute_mic(MicAlgo::HmacSha1, &kck, &frame);
+    frame[81..97].copy_from_slice(&mic);
+    frame
+}
+
+pub fn build_access_request(s: &SimRequest, secret: &[u8], id: u8) -> Vec<u8> {
+    let auth: [u8; 16] = rand::random();
+    let mac_plain = hex::encode(s.client_mac);
+    let dashed = |m: &MacAddr| format_mac(m).replace(':', "-");
+
+    let mut attrs: Vec<(u8, Vec<u8>)> =
+        vec![(radius::ATTR_USER_NAME, mac_plain.clone().into_bytes())];
+    if s.include_user_password {
+        attrs.push((
+            radius::ATTR_USER_PASSWORD,
+            hide_password(mac_plain.as_bytes(), secret, &auth),
+        ));
+    }
+    attrs.push((6, 10u32.to_be_bytes().to_vec())); // Service-Type = Call-Check
+    attrs.push((
+        radius::ATTR_CALLED_STATION_ID,
+        format!("{}:{}", dashed(&s.bssid), s.ssid).into_bytes(),
+    ));
+    attrs.push((
+        radius::ATTR_CALLING_STATION_ID,
+        dashed(&s.client_mac).into_bytes(),
+    ));
+    attrs.push((61, 19u32.to_be_bytes().to_vec())); // NAS-Port-Type = Wireless-802.11
+    if s.include_wlan_ssid {
+        attrs.push((
+            radius::ATTR_VENDOR_SPECIFIC,
+            cisco_vsa("cisco-wlan-ssid", s.ssid.as_bytes()),
+        ));
+    }
+    if s.omit != Some("cisco-bssid") {
+        attrs.push((
+            radius::ATTR_VENDOR_SPECIFIC,
+            cisco_vsa("cisco-bssid", format_mac(&s.bssid).as_bytes()),
+        ));
+    }
+    if s.omit != Some("cisco-anonce") {
+        attrs.push((
+            radius::ATTR_VENDOR_SPECIFIC,
+            cisco_vsa("cisco-anonce", &s.anonce),
+        ));
+    }
+    if s.omit != Some("cisco-8021x-data") {
+        let mut m2 = build_m2(s);
+        if s.corrupt_eapol {
+            m2[1] = 0; // not an EAPOL-Key frame
+        }
+        match s.split_eapol_at {
+            Some(at) => {
+                attrs.push((
+                    radius::ATTR_VENDOR_SPECIFIC,
+                    cisco_vsa("cisco-8021x-data", &m2[..at]),
+                ));
+                attrs.push((
+                    radius::ATTR_VENDOR_SPECIFIC,
+                    cisco_vsa("cisco-8021x-data", &m2[at..]),
+                ));
+            }
+            None => attrs.push((
+                radius::ATTR_VENDOR_SPECIFIC,
+                cisco_vsa("cisco-8021x-data", &m2),
+            )),
+        }
+    }
+    encode_request(radius::ACCESS_REQUEST, id, auth, &attrs, secret)
+}
+
+/// `easypsk simulate --server HOST[:PORT] --secret S --ssid SSID --passphrase P`
+pub fn run(args: &[String]) -> Result<()> {
+    let mut server = None;
+    let mut secret = std::env::var("EASYPSK_RADIUS_SECRET").ok();
+    let mut ssid = None;
+    let mut pass = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || {
+            it.next()
+                .cloned()
+                .with_context(|| format!("{a} needs a value"))
+        };
+        match a.as_str() {
+            "--server" => server = Some(val()?),
+            "--secret" => secret = Some(val()?),
+            "--ssid" => ssid = Some(val()?),
+            "--passphrase" => pass = Some(val()?),
+            other => bail!("unknown option {other}"),
+        }
+    }
+    let usage = "usage: easypsk simulate --server HOST[:PORT] --secret SECRET --ssid SSID --passphrase PASSPHRASE";
+    let (Some(server), Some(secret), Some(ssid), Some(pass)) = (server, secret, ssid, pass) else {
+        bail!(usage)
+    };
+    let server = if server.contains(':') {
+        server
+    } else {
+        format!("{server}:1812")
+    };
+    let addr = server
+        .to_socket_addrs()?
+        .next()
+        .context("cannot resolve server")?;
+
+    let sim = SimRequest::new(&ssid, &pass);
+    let req = build_access_request(&sim, secret.as_bytes(), rand::random());
+    let req_auth: [u8; 16] = req[4..20].try_into()?;
+    let sock = UdpSocket::bind(if addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })?;
+    sock.set_read_timeout(Some(Duration::from_secs(3)))?;
+    sock.send_to(&req, addr)?;
+    let mut buf = [0u8; 4096];
+    let (n, _) = sock.recv_from(&mut buf).context(
+        "no response within 3s: is this host listed in EASYPSK_RADIUS_CLIENTS, and is the secret right? (the server drops unknown clients silently)",
+    )?;
+    let resp = &buf[..n];
+    if !response_authenticator_ok(resp, &req_auth, secret.as_bytes()) {
+        bail!("response authenticator does not verify: shared secret mismatch");
+    }
+    let mut check = resp.to_vec();
+    check[4..20].copy_from_slice(&req_auth);
+    let p = Packet::parse(&check)?;
+    let verdict = match p.code {
+        radius::ACCESS_ACCEPT => "Access-Accept",
+        radius::ACCESS_REJECT => "Access-Reject",
+        _ => "unexpected response",
+    };
+    println!(
+        "{verdict} from {addr} (client {}, SSID {ssid:?})",
+        format_mac(&sim.client_mac)
+    );
+    for pair in p.cisco_avpairs() {
+        let s = String::from_utf8_lossy(pair);
+        if let Some(rest) = s.strip_prefix("psk=") {
+            println!("  Cisco-AVPair psk=<{} characters>", rest.len());
+        } else {
+            println!("  Cisco-AVPair {s}");
+        }
+    }
+    if let Some(v) = p.attr(radius::ATTR_TUNNEL_PRIVATE_GROUP_ID) {
+        println!("  Tunnel-Private-Group-Id {}", String::from_utf8_lossy(v));
+    }
+    if p.code != radius::ACCESS_ACCEPT {
+        std::process::exit(2);
+    }
+    Ok(())
+}

@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EasyPSK RADIUS</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #657085; --line: #e3e6eb;
+    --accent: #1f6feb; --ok: #1a7f37; --warn: #9a6700; --bad: #cf222e;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0d1117; --card: #161b22; --text: #e6edf3; --muted: #8b949e; --line: #30363d; --accent: #4493f8; --ok: #3fb950; --warn: #d29922; --bad: #f85149; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); }
+  header { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: baseline; padding: 16px 24px; border-bottom: 1px solid var(--line); background: var(--card); }
+  header h1 { font-size: 18px; margin: 0; }
+  header .meta { color: var(--muted); }
+  main { max-width: 1200px; margin: 0 auto; padding: 20px 24px 60px; display: grid; gap: 20px; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  td.num { font-variant-numeric: tabular-nums; }
+  tr.off td { color: var(--muted); }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; border: 1px solid currentColor; }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+  form.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px 14px; align-items: end; }
+  label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+  input, select, textarea { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); width: 100%; }
+  button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { color: var(--bad); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .secret { font-family: ui-monospace, monospace; }
+  #banner { display: none; padding: 10px 14px; border-radius: 6px; border: 1px solid var(--warn); color: var(--warn); }
+  #toast { position: fixed; bottom: 16px; right: 16px; max-width: 420px; padding: 10px 14px; border-radius: 6px; background: var(--card); border: 1px solid var(--line); display: none; box-shadow: 0 4px 14px rgba(0,0,0,.15); }
+  .stats { display: flex; flex-wrap: wrap; gap: 8px 28px; }
+  .stats div b { display: block; font-size: 18px; }
+  .stats div span { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>EasyPSK RADIUS</h1>
+  <span class="meta" id="hdr"></span>
+</header>
+<main>
+  <div id="banner"></div>
+
+  <section>
+    <h2>Status</h2>
+    <div class="stats" id="stats"></div>
+    <div id="replicas" style="margin-top:12px"></div>
+  </section>
+
+  <section>
+    <h2>SSIDs</h2>
+    <p class="muted" style="margin-top:0">Add each EasyPSK WLAN exactly as it is broadcast (case-sensitive). The SSID is part of the key derivation, so a PSK only works on the SSID it belongs to.</p>
+    <table><thead><tr><th>SSID</th><th>Description</th><th>PSKs</th><th></th></tr></thead><tbody id="ssids"></tbody></table>
+    <form class="grid writes" id="ssidForm" style="margin-top:12px">
+      <label>SSID<input name="ssid_name" maxlength="32" required></label>
+      <label>Description<input name="description" maxlength="200"></label>
+      <div><button class="primary">Add SSID</button></div>
+    </form>
+  </section>
+
+  <section>
+    <h2 id="pskFormTitle">Add PSK</h2>
+    <form class="grid writes" id="pskForm">
+      <input type="hidden" name="psk_id">
+      <label>Label (tenant, device group…)<input name="label" maxlength="64" required></label>
+      <label>SSID<select name="ssid_id" required></select></label>
+      <label>Passphrase (8–63 characters)
+        <div class="row" style="flex-wrap:nowrap"><input name="passphrase" class="secret" maxlength="63" autocomplete="off"><button type="button" id="gen" title="Generate">⟳</button></div>
+      </label>
+      <label>Segmentation
+        <select name="seg_type"><option value="none">None (WLAN default)</option><option value="vlan">VLAN</option><option value="udn">UDN private group</option></select>
+      </label>
+      <label>VLAN ID/name or UDN group ID<input name="seg_value" maxlength="32"></label>
+      <label>Valid from<input name="valid_from" type="datetime-local"></label>
+      <label>Expires (optional)<input name="expire_at" type="datetime-local"></label>
+      <label>Note<input name="note" maxlength="500"></label>
+      <label class="row" style="flex-direction:row;align-items:center"><input type="checkbox" name="enabled" checked style="width:auto"> Enabled</label>
+      <div class="row"><button class="primary" id="pskSubmit">Add PSK</button><button type="button" id="pskCancel" style="display:none">Cancel</button></div>
+    </form>
+  </section>
+
+  <section>
+    <div class="row" style="justify-content:space-between">
+      <h2>PSKs</h2>
+      <div class="row">
+        <select id="filterSsid" style="width:180px"><option value="">All SSIDs</option></select>
+        <input id="filterText" placeholder="Filter…" style="width:180px">
+        <label class="row" style="flex-direction:row;align-items:center"><input type="checkbox" id="reveal" style="width:auto"> Show passphrases</label>
+      </div>
+    </div>
+    <table>
+      <thead><tr><th>Label</th><th>SSID</th><th>Passphrase</th><th>Segment</th><th>Validity</th><th>State</th><th></th></tr></thead>
+      <tbody id="psks"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <div class="row" style="justify-content:space-between"><h2>Recent authentications (this node)</h2><span class="muted">refreshes every 5 s</span></div>
+    <table>
+      <thead><tr><th>Time</th><th>Result</th><th>SSID</th><th>Client</th><th>PSK</th><th>Segment / reason</th><th>Controller</th><th>Time taken</th></tr></thead>
+      <tbody id="events"></tbody>
+    </table>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+"use strict";
+let state = { status: null, ssids: [], psks: [] };
+const $ = (s) => document.querySelector(s);
+
+function el(tag, props = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e[k] = v;
+  }
+  for (const c of children) if (c != null) e.append(c instanceof Node ? c : String(c));
+  return e;
+}
+
+function toast(msg, bad) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.className = bad ? "bad" : "";
+  t.style.display = "block";
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (t.style.display = "none"), bad ? 8000 : 3000);
+}
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, {
+    ...opts,
+    headers: opts.body ? { "Content-Type": "application/json" } : {},
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  if (r.status === 204) return null;
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+
+const fmtTime = (t) => (t ? new Date(t * 1000).toLocaleString() : "—");
+const ago = (t) => {
+  if (!t) return "never";
+  const s = Math.max(0, Math.round(Date.now() / 1000 - t));
+  return s < 60 ? s + " s ago" : s < 3600 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago";
+};
+const toLocalInput = (t) => {
+  if (!t) return "";
+  const d = new Date(t * 1000);
+  d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+  return d.toISOString().slice(0, 16);
+};
+const fromLocalInput = (v) => (v ? Math.floor(new Date(v).getTime() / 1000) : null);
+const segText = (t, v) => (t === "vlan" ? "VLAN " + v : t === "udn" ? "UDN " + v : "WLAN default");
+const isReplica = () => state.status && state.status.role === "replica";
+
+function renderStatus() {
+  const s = state.status;
+  $("#hdr").textContent = `${s.node} · ${s.role} · v${s.version}`;
+  const stats = $("#stats");
+  stats.replaceChildren(
+    el("div", {}, el("b", {}, s.active_psks), el("span", {}, "active PSKs loaded")),
+    el("div", {}, el("b", {}, s.revision), el("span", {}, "data revision")),
+    el("div", {}, el("b", {}, s.radius.clients.join(", ") || "none"), el("span", {}, "allowed controllers")),
+    el("div", {}, el("b", {}, `${s.radius.auth_port}/${s.radius.acct_port || "off"}`), el("span", {}, "RADIUS auth/acct ports")),
+  );
+  if (s.decrypt_errors) stats.append(el("div", { class: "bad" }, el("b", {}, s.decrypt_errors), el("span", {}, "PSKs that cannot be decrypted (wrong master key)")));
+
+  const banner = $("#banner");
+  const rep = $("#replicas");
+  if (s.role === "replica") {
+    const sy = s.sync;
+    const healthy = sy.last_success && !sy.last_error;
+    banner.style.display = "block";
+    banner.textContent = `Read-only replica. Make changes on the primary: ${s.primary_url}. Last successful sync: ${ago(sy.last_success)}.` + (sy.last_error ? ` Last error: ${sy.last_error}` : "");
+    banner.className = healthy ? "" : "bad";
+    rep.replaceChildren();
+  } else {
+    banner.style.display = "none";
+    const now = s.now;
+    const rows = s.replicas.map((r) => {
+      const current = r.revision === s.revision;
+      const stale = now - r.at > 60;
+      return el("tr", {},
+        el("td", {}, r.node), el("td", {}, r.addr), el("td", {}, ago(r.at)),
+        el("td", {}, el("span", { class: "pill " + (stale ? "bad" : current ? "ok" : "warn") }, stale ? "not polling" : current ? "in sync" : "updating")));
+    });
+    rep.replaceChildren(rows.length
+      ? el("table", {}, el("thead", {}, el("tr", {}, el("th", {}, "Replica"), el("th", {}, "Address"), el("th", {}, "Last poll"), el("th", {}, "State"))), el("tbody", {}, ...rows))
+      : el("p", { class: "warn" }, "No replica has polled this primary since it started."));
+  }
+  document.querySelectorAll(".writes button, .writes input, .writes select").forEach((e) => (e.disabled = isReplica()));
+}
+
+function renderSsids() {
+  const counts = {};
+  for (const p of state.psks) counts[p.ssid_id] = (counts[p.ssid_id] || 0) + 1;
+  $("#ssids").replaceChildren(...state.ssids.map((s) =>
+    el("tr", {},
+      el("td", {}, el("b", {}, s.name)),
+      el("td", {}, s.description || ""),
+      el("td", { class: "num" }, counts[s.id] || 0),
+      el("td", {}, el("button", { class: "danger", disabled: isReplica(), onclick: () => delSsid(s, counts[s.id] || 0) }, "Delete")))));
+  if (!state.ssids.length) $("#ssids").append(el("tr", {}, el("td", { colSpan: 4, class: "muted" }, "No SSIDs yet. Add your EasyPSK WLAN first.")));
+
+  for (const sel of [$("#pskForm [name=ssid_id]"), $("#filterSsid")]) {
+    const keep = sel.value;
+    const opts = state.ssids.map((s) => el("option", { value: s.id }, s.name));
+    if (sel.id === "filterSsid") opts.unshift(el("option", { value: "" }, "All SSIDs"));
+    sel.replaceChildren(...opts);
+    sel.value = keep;
+    // A removed or not-yet-chosen SSID falls back to "All" (filter) or the first SSID (form).
+    if (sel.value !== keep || sel.selectedIndex < 0) sel.selectedIndex = 0;
+  }
+}
+
+function renderPsks() {
+  const now = Date.now() / 1000;
+  const fs = $("#filterSsid").value;
+  const ft = $("#filterText").value.toLowerCase();
+  const reveal = $("#reveal").checked;
+  const list = state.psks.filter((p) => (!fs || String(p.ssid_id) === fs) && (!ft || (p.label + " " + p.note + " " + p.seg_value).toLowerCase().includes(ft)));
+  $("#psks").replaceChildren(...list.map((p) => {
+    let st, cls;
+    if (!p.enabled) [st, cls] = ["disabled", "muted"];
+    else if (p.passphrase == null) [st, cls] = ["undecryptable", "bad"];
+    else if (p.valid_from > now) [st, cls] = ["scheduled", "warn"];
+    else if (p.expire_at && p.expire_at <= now) [st, cls] = ["expired", "bad"];
+    else [st, cls] = ["active", "ok"];
+    const validity = (p.expire_at ? `until ${fmtTime(p.expire_at)}` : "no expiry") + (p.valid_from > now ? ` · from ${fmtTime(p.valid_from)}` : "");
+    return el("tr", { class: st === "active" ? "" : "off", title: p.note || "" },
+      el("td", {}, el("b", {}, p.label), p.note ? el("div", { class: "muted" }, p.note) : null),
+      el("td", {}, p.ssid),
+      el("td", { class: "secret" }, reveal ? (p.passphrase ?? "?") : "••••••••",
+        el("button", { style: "margin-left:6px;padding:1px 6px", title: "Copy", onclick: () => navigator.clipboard.writeText(p.passphrase || "").then(() => toast("Copied")) }, "⧉")),
+      el("td", {}, segText(p.seg_type, p.seg_value)),
+      el("td", {}, validity),
+      el("td", {}, el("span", { class: "pill " + cls }, st)),
+      el("td", {}, el("div", { class: "row" },
+        el("button", { disabled: isReplica(), onclick: () => editPsk(p) }, "Edit"),
+        el("button", { class: "danger", disabled: isReplica(), onclick: () => delPsk(p) }, "Delete"))));
+  }));
+  if (!list.length) $("#psks").append(el("tr", {}, el("td", { colSpan: 7, class: "muted" }, state.psks.length ? "No PSKs match the filter." : "No PSKs yet.")));
+}
+
+async function loadEvents() {
+  try {
+    const ev = await api("/api/events");
+    $("#events").replaceChildren(...ev.slice(0, 100).map((e) => el("tr", {},
+      el("td", {}, fmtTime(e.at)),
+      el("td", {}, el("span", { class: "pill " + (e.result === "accept" ? "ok" : "bad") }, e.result)),
+      el("td", {}, e.ssid), el("td", { class: "secret" }, e.client_mac), el("td", {}, e.psk || ""),
+      el("td", {}, e.result === "accept" ? (e.segment ? segText(e.segment.type, e.segment.value || "") : "") : e.reason),
+      el("td", {}, e.nas), el("td", { class: "num" }, (e.micros / 1000).toFixed(1) + " ms"))));
+    if (!ev.length) $("#events").append(el("tr", {}, el("td", { colSpan: 8, class: "muted" }, "Nothing yet.")));
+  } catch (e) { /* keep last view */ }
+}
+
+async function loadAll() {
+  try {
+    [state.status, state.ssids, state.psks] = await Promise.all([api("/api/status"), api("/api/ssids"), api("/api/psks")]);
+    renderStatus(); renderSsids(); renderPsks();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function delSsid(s, n) {
+  if (!confirm(`Delete SSID "${s.name}"` + (n ? ` and its ${n} PSK(s)?` : "?"))) return;
+  try { await api(`/api/ssids/${s.id}`, { method: "DELETE" }); toast("SSID deleted"); loadAll(); } catch (e) { toast(e.message, true); }
+}
+
+async function delPsk(p) {
+  if (!confirm(`Delete PSK "${p.label}"? Clients using it can no longer join.`)) return;
+  try { await api(`/api/psks/${p.id}`, { method: "DELETE" }); toast("PSK deleted"); loadAll(); } catch (e) { toast(e.message, true); }
+}
+
+function resetPskForm() {
+  const f = $("#pskForm");
+  f.reset();
+  f.psk_id.value = "";
+  f.passphrase.placeholder = "";
+  $("#pskFormTitle").textContent = "Add PSK";
+  $("#pskSubmit").textContent = "Add PSK";
+  $("#pskCancel").style.display = "none";
+}
+
+function editPsk(p) {
+  const f = $("#pskForm");
+  f.psk_id.value = p.id;
+  f.label.value = p.label;
+  f.ssid_id.value = p.ssid_id;
+  f.passphrase.value = "";
+  f.passphrase.placeholder = "leave empty to keep the current passphrase";
+  f.seg_type.value = p.seg_type;
+  f.seg_value.value = p.seg_value;
+  f.valid_from.value = toLocalInput(p.valid_from);
+  f.expire_at.value = toLocalInput(p.expire_at);
+  f.note.value = p.note;
+  f.enabled.checked = p.enabled;
+  $("#pskFormTitle").textContent = `Edit PSK "${p.label}"`;
+  $("#pskSubmit").textContent = "Save";
+  $("#pskCancel").style.display = "";
+  f.scrollIntoView({ behavior: "smooth" });
+}
+
+function generatePassphrase() {
+  // Unambiguous characters; 16 chars ≈ 90 bits.
+  const alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  const out = [];
+  const buf = new Uint32Array(16);
+  crypto.getRandomValues(buf);
+  for (const n of buf) out.push(alphabet[n % alphabet.length]);
+  return out.join("").replace(/(.{4})(?!$)/g, "$1-");
+}
+
+$("#gen").addEventListener("click", () => { $("#pskForm").passphrase.value = generatePassphrase(); });
+$("#pskCancel").addEventListener("click", resetPskForm);
+$("#filterSsid").addEventListener("change", renderPsks);
+$("#filterText").addEventListener("input", renderPsks);
+$("#reveal").addEventListener("change", renderPsks);
+
+$("#ssidForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  try {
+    await api("/api/ssids", { method: "POST", body: { name: f.ssid_name.value, description: f.description.value } });
+    f.reset(); toast("SSID added"); loadAll();
+  } catch (e) { toast(e.message, true); }
+});
+
+$("#pskForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  const body = {
+    label: f.label.value,
+    ssid_id: Number(f.ssid_id.value),
+    passphrase: f.passphrase.value || null,
+    seg_type: f.seg_type.value,
+    seg_value: f.seg_type.value === "none" ? "" : f.seg_value.value,
+    valid_from: fromLocalInput(f.valid_from.value),
+    expire_at: fromLocalInput(f.expire_at.value),
+    enabled: f.enabled.checked,
+    note: f.note.value,
+  };
+  try {
+    if (f.psk_id.value) await api(`/api/psks/${f.psk_id.value}`, { method: "PUT", body });
+    else await api("/api/psks", { method: "POST", body });
+    toast(f.psk_id.value ? "PSK saved" : "PSK added");
+    resetPskForm(); loadAll();
+  } catch (e) { toast(e.message, true); }
+});
+
+loadAll();
+loadEvents();
+setInterval(loadEvents, 5000);
+setInterval(loadAll, 30000);
+</script>
+</body>
+</html>
