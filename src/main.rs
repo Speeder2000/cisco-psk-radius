@@ -35,6 +35,7 @@ USAGE:
   cisco-psk-radius show-key         print this node's master key (for a replica, or an offline backup)
   cisco-psk-radius gen-key          print a new random master key
   cisco-psk-radius healthcheck      exit 0 if the local server is healthy (Docker HEALTHCHECK)
+  cisco-psk-radius version          print the version
   cisco-psk-radius simulate --server HOST[:PORT] --secret SECRET --ssid SSID --passphrase PASSPHRASE
                                     send an EasyPSK Access-Request like a controller would
   cisco-psk-radius simulate --server HOST[:PORT] --secret SECRET --ssid SSID --mac MAC [--hostname NAME] [--ip IP]
@@ -71,6 +72,10 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("healthcheck") => healthcheck(),
+        Some("version" | "--version" | "-V") => {
+            println!("cisco-psk-radius {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Some("simulate") => sim::run(&args[1..]),
         Some("-h" | "--help" | "help") => {
             println!("{HELP}");

@@ -20,7 +20,16 @@ The master key is generated on first start in `/mnt/user/appdata/cisco-psk-radiu
 
 ## 2. Replica on Proxmox
 
-Run Docker in a VM or in a Debian/Ubuntu LXC container (*Options → Features: nesting=1, keyctl=1*), then start the replica. It needs no secrets either:
+The simplest host is a Docker VM. On the Proxmox host, the [community-scripts](https://community-scripts.org/scripts/docker-vm) *Docker VM* script builds one (Debian 13, Docker from get.docker.com). Inside the VM, its [Arcane addon](https://community-scripts.org/docs/tools/addon/arcane) adds a web UI for stacks at `http://<vm-ip>:3552`. Review a script before you run it as root. Notes:
+
+- **Telemetry**: the VM script sends anonymous install statistics only if `/usr/local/community-scripts/diagnostics` on the Proxmox host says `DIAGNOSTICS=yes` (the LXC scripts ask once and write that file). Set it to `DIAGNOSTICS=no` to opt out.
+- **Login**: without Cloud-Init, root logs in on the console without a password. Set one with `passwd` and add your SSH key after the first boot.
+- **Disk**: the default 10 GB is tight for Docker; choose *Advanced* and give it 20–32 GB.
+- **IP**: give the VM a fixed address (a DHCP reservation for its MAC). The WLC talks to it by IP.
+
+Then deploy [deploy/compose/compose.yaml](../deploy/compose/compose.yaml) as a stack: in Arcane, create a project, paste the file and set `CISCO_PSK_PRIMARY_URL` and `CISCO_PSK_NODE_NAME`. It needs no secrets. Data lives in `/opt/cisco-psk-radius` on the VM. To update, pull and redeploy the stack.
+
+Without compose, the same in one command (also fine in a Debian/Ubuntu LXC with *Options → Features: nesting=1, keyctl=1*):
 
 ```sh
 mkdir -p /opt/cisco-psk-radius
@@ -174,6 +183,15 @@ For **iPSK**, also:
 - once the WLC sends accounting with RADIUS profiling (section 3a): **hostname**, **IP address**, **DHCP vendor class** (e.g. `udhcp` on ESP-based devices) and the WLC's **device type**
 - **first and last seen** (kept in this node's database across restarts)
 - **Details**: every attribute the WLC sent in the request and in its last accounting packet, secrets hidden
+
+**Many devices at once**: [scripts/import-devices.py](../scripts/import-devices.py) adds devices from a CSV (`mac,name,group[,note][,enabled]`, where `group` is the PSK label and empty means the default). Run it against the primary from any machine with Python 3; it asks for the admin password:
+
+```sh
+./import-devices.py --url https://<primary-ip>:8443 --insecure --dry-run devices.csv   # check
+./import-devices.py --url https://<primary-ip>:8443 --insecure devices.csv             # add
+```
+
+MACs from `show wireless client summary` (`aaaa.bbbb.cccc`) work as they are. Devices already listed are skipped, so it's safe to run again. Phones and laptops use a different private MAC per SSID: list the one they use on this SSID.
 
 Replicas send their authentications and client details to the primary on every sync, so the primary's list covers every node, and you add devices there wherever the client connected.
 
