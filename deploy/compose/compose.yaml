@@ -2,8 +2,8 @@
 # with Arcane). No secrets belong here: the replica asks for the primary's
 # master key in its web UI on first start.
 #
-# Set the two values marked <...>, then deploy. Update by pulling the image and
-# redeploying (Arcane: Redeploy / Pull & redeploy).
+# Copy .env.example to .env and fill in its first block, then deploy. Update
+# by pulling the image and redeploying (Arcane: Redeploy / Pull & redeploy).
 services:
   cisco-psk-radius:
     image: ghcr.io/speeder2000/cisco-psk-radius:latest
@@ -11,12 +11,8 @@ services:
     restart: unless-stopped
     # RADIUS on 1812/1813 udp and the web UI on 8443, directly on the host's IP.
     network_mode: host
-    environment:
-      CISCO_PSK_ROLE: replica
-      CISCO_PSK_PRIMARY_URL: https://<primary-ip>:8443
-      CISCO_PSK_NODE_NAME: <this-node-name>
-      PUID: "1000"
-      PGID: "1000"
+    # Settings: copy .env.example to .env next to this file and fill it in.
+    env_file: .env
     volumes:
       # Absolute path, so the data outlives the stack and Arcane's project folder.
       - /opt/cisco-psk-radius:/data
