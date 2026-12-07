@@ -20,6 +20,8 @@ Access-Accept carries `psk-mode=ascii`, `psk=<passphrase>`, the PSK's segment (V
 
 Moving a device to another PSK takes effect when it reconnects. Tick *Reconnect it now* (or click *Reconnect*) and the server sends the controller an RFC 5176 **Disconnect-Request**. It goes to the controller the client last authenticated through on this node, otherwise to every controller listed by a single address.
 
+To make clients easy to recognise, *Recent authentications* shows each one's MAC vendor (or *random MAC*), AP, and, from the WLC's accounting with RADIUS profiling, its hostname, IP address and DHCP vendor class, plus first/last seen and every attribute the WLC sent. Replicas report their authentications to the primary, so you can add a device from the primary wherever it connected.
+
 Because the decision is made from the MAC alone, a guest with a *different* passphrase cannot be told apart from an IoT device: unlisted clients all get the default PSK. Give guests their own SSID, or the default PSK.
 
 ## How EasyPSK works
@@ -73,6 +75,7 @@ Differences from a direct implementation of the article:
 ```
 
 - **Both nodes answer RADIUS.** Each one holds a full copy of the data in its own SQLite file.
+- **Replicas report back.** With each poll a replica posts its recent authentications and client details (signed with the same key), so the primary's UI shows every node's activity.
 - **You edit on the primary.** The replica polls it and applies only snapshots that are signed with the shared master key and less than 5 minutes old. A changed or revoked PSK reaches the replica within one poll interval.
 - **The primary can go down.** The replica keeps serving its last good copy, including across restarts.
 - **Failover is one setting.** Set `EASYPSK_ROLE=primary` on the replica and restart it. When the old primary returns, start it as a replica pointing at the new primary. See [docs/INSTALL.md](docs/INSTALL.md#failover).
@@ -87,6 +90,7 @@ Settings are environment variables; none of them is a secret. Everything persist
 |---|---|
 | `easypsk.db` (+ `-wal`, `-shm`) | SQLite database: SSIDs, PSKs and controllers (secrets encrypted), iPSK devices (MAC, name, PSK), admin accounts (argon2id hashes) |
 | `master.key` | master key: generated on the primary, entered once on a replica. Keep an offline copy. |
+| (in `easypsk.db`) `clients_seen` | per-node client details: first/last seen, hostname, IP, AP. Not synced to replicas; replicas report theirs to the primary |
 | `tls/cert.pem`, `tls/key.pem` | web certificate (self-signed on first start; replace with your own) |
 
 | Variable | Default | |
@@ -107,6 +111,7 @@ Settings are environment variables; none of them is a secret. Everything persist
 | `EASYPSK_MAX_IN_FLIGHT` | `256` | concurrent requests before answering "server busy" |
 | `EASYPSK_LOG` | `info` | log filter (`debug`, `warn`, …) |
 | `EASYPSK_DATA_DIR` | `/data` | data folder |
+| `EASYPSK_OUI_FILE` | `/usr/share/easypsk/oui.txt` | MAC vendor list (`XXXXXX<TAB>Name` per line; the image ships Wireshark's) |
 | `PUID` / `PGID` | `99` / `100` | owner of `/data` (Unraid `nobody:users`) |
 
 The container runs as `PUID:PGID` with no capabilities. All of its ports are above 1024.
@@ -120,6 +125,7 @@ Everything was tested with a controller simulator (`easypsk simulate`), whose ha
 iPSK:
 - Whether your release sends Message-Authenticator in MAC-filtering requests. If the log says packets are dropped for lacking it, upgrade IOS XE or set `EASYPSK_REQUIRE_MESSAGE_AUTHENTICATOR=false`.
 - The AVPair for peer-to-peer groups (`private-group-id=…` is what you would put in *extra AVPairs*) and whether peer-to-peer blocking applies across APs in FlexConnect local switching.
+- The accounting format of `dhcp-option` / `http-tlv` (read as 2-byte type, 2-byte length, value) and the device-classifier AVPair names (`dc-profile-name`, `dc-device-name`, `dc-device-class-tag`). *Details* shows the raw attributes if a field stays empty.
 - The Calling-Station-Id format the WLC accepts in a Disconnect-Request. The server repeats the format the WLC sent; before the client was seen it uses `aa-bb-cc-dd-ee-ff`.
 
 EasyPSK:

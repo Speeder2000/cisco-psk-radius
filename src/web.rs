@@ -90,6 +90,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/sync/snapshot", get(sync::serve_snapshot))
+        .route("/api/sync/report", post(sync::receive_report))
         .layer(middleware::from_fn(security_headers))
         .with_state(shared)
 }
@@ -499,6 +500,24 @@ async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
     }))
 }
 
+/// What is known about a client, for the UI.
+fn client_json(c: &crate::state::ClientSeen) -> serde_json::Value {
+    json!({
+        "ap": c.ap,
+        "ip": c.ip,
+        "hostname": c.hostname,
+        "dhcp_vendor": c.dhcp_vendor,
+        "user_agent": c.user_agent,
+        "device_type": c.device_type,
+        "first_seen": c.first_seen,
+        "last_seen": c.last_seen,
+        "last_node": c.node,
+        "accounting": c.accounting,
+    })
+}
+
+/// Recent authentications: this node's and, on a primary, its replicas'. Each
+/// carries what is currently known about the client.
 async fn events(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
     let ev: Vec<_> = shared
         .events
@@ -508,7 +527,20 @@ async fn events(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
         .take(200)
         .cloned()
         .collect();
-    Json(json!(ev))
+    let seen = shared.seen.lock().unwrap_or_else(|e| e.into_inner());
+    let out: Vec<serde_json::Value> = ev
+        .iter()
+        .map(|e| {
+            let mut v = json!(e);
+            if let Some(c) =
+                crate::easypsk::parse_mac(e.client_mac.as_bytes()).and_then(|m| seen.get(&m))
+            {
+                v["client"] = client_json(c);
+            }
+            v
+        })
+        .collect();
+    Json(json!(out))
 }
 
 #[derive(Deserialize)]
@@ -1057,6 +1089,9 @@ struct DeviceView {
     enabled: bool,
     note: String,
     last_seen: Option<i64>,
+    vendor: Option<String>,
+    random_mac: bool,
+    client: Option<serde_json::Value>,
     created_at: i64,
     updated_at: i64,
 }
@@ -1068,28 +1103,28 @@ async fn list_devices(State(shared): State<Arc<Shared>>) -> AppResult<Json<serde
         .into_iter()
         .map(|p| (p.id, p.label))
         .collect();
-    let seen = shared
-        .seen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let rows: Vec<DeviceView> = shared
-        .store
-        .devices()?
+    let devices = shared.store.devices()?;
+    let seen = shared.seen.lock().unwrap_or_else(|e| e.into_inner());
+    let rows: Vec<DeviceView> = devices
         .into_iter()
-        .map(|d| DeviceView {
-            id: d.id,
-            last_seen: crate::easypsk::parse_mac(d.mac.as_bytes())
-                .and_then(|m| seen.get(&m))
-                .map(|s| s.at),
-            psk: d.psk_id.and_then(|p| labels.get(&p).cloned()),
-            psk_id: d.psk_id,
-            mac: d.mac,
-            name: d.name,
-            enabled: d.enabled,
-            note: d.note,
-            created_at: d.created_at,
-            updated_at: d.updated_at,
+        .map(|d| {
+            let mac = crate::easypsk::parse_mac(d.mac.as_bytes());
+            let c = mac.and_then(|m| seen.get(&m));
+            DeviceView {
+                id: d.id,
+                last_seen: c.map(|c| c.last_seen),
+                vendor: mac.and_then(|m| crate::oui::vendor(&m)),
+                random_mac: mac.is_some_and(|m| crate::oui::is_random(&m)),
+                client: c.map(client_json),
+                psk: d.psk_id.and_then(|p| labels.get(&p).cloned()),
+                psk_id: d.psk_id,
+                mac: d.mac,
+                name: d.name,
+                enabled: d.enabled,
+                note: d.note,
+                created_at: d.created_at,
+                updated_at: d.updated_at,
+            }
         })
         .collect();
     Ok(Json(json!(rows)))

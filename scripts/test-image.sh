@@ -14,7 +14,9 @@
 #   7. a second replica gets its key by copying master.key (plan b)
 #   iPSK: an iPSK SSID with a default PSK and listed devices (shared passphrase,
 #   per-device VLAN and AVPairs, blocking), CoA disconnect against a fake WLC,
-#   attribute logging without secrets, and device sync to the replica
+#   attribute logging without secrets, client details from accounting (hostname,
+#   vendor, first/last seen kept across a restart), device sync to the replica,
+#   and the replica's authentications reported to the primary
 #
 # Usage: scripts/test-image.sh [image]   (default easypsk-radius:dev)
 set -Eeuo pipefail
@@ -80,6 +82,21 @@ simulate() { # simulate NODE_IP SSID PASSPHRASE -> prints the server's answer
 simulate_mac() { # simulate_mac NODE_IP SSID MAC [NETWORK]   (NETWORK: e.g. container:NAME)
     docker run --rm --network "${4:-$net}" --entrypoint /usr/local/bin/easypsk "$image" \
         simulate --server "$1" --secret "$secret" --ssid "$2" --mac "$3" || true
+}
+
+simulate_acct() { # simulate_acct NODE_IP SSID MAC HOSTNAME IP   (auth, then accounting with DHCP details)
+    docker run --rm --network "$net" --entrypoint /usr/local/bin/easypsk "$image" \
+        simulate --server "$1" --secret "$secret" --ssid "$2" --mac "$3" --hostname "$4" --ip "$5" || true
+}
+
+# Prints the field of the newest event for a MAC: event_field NODE_IP MAC PYTHON_EXPR(e)
+event_field() {
+    api "$1" GET /api/events >/dev/null
+    python3 -c 'import json,sys
+ev=[e for e in json.load(open(sys.argv[1])) if e["client_mac"]==sys.argv[2]]
+e=ev[0] if ev else {}
+c=e.get("client",{})
+print(eval(sys.argv[3]))' "$work/body" "$2" "$3"
 }
 
 wait_healthy() {
@@ -171,6 +188,24 @@ grep -q 'psk=<hidden, 21 characters>' <<<"$log" || fail "reply attributes not lo
 grep -qF -e iot-shared-passphrase -e "$secret" <<<"$log" && fail "a secret appears in the attribute log"
 pass "EASYPSK_LOG_ATTRIBUTES logs requests and replies without passphrases or secrets"
 
+echo "== client details"
+out="$(simulate_acct "$primary_ip" IoT 24:6f:28:00:00:01 shellyplug-s-1A2B3C 10.10.11.23)"
+grep -q '^Accounting-Response' <<<"$out" || fail "no accounting response: $out"
+[ "$(event_field "$primary_ip" 24:6f:28:00:00:01 'c.get("hostname")')" = shellyplug-s-1A2B3C ] || fail "hostname from accounting not shown: $(cat "$work/body" | head -c 600)"
+[ "$(event_field "$primary_ip" 24:6f:28:00:00:01 'c.get("ip")')" = 10.10.11.23 ] || fail "IP from accounting not shown"
+[ "$(event_field "$primary_ip" 24:6f:28:00:00:01 'e.get("vendor")')" = Espressif ] || fail "vendor not shown (MAC vendor list missing from the image?)"
+[ "$(event_field "$primary_ip" 02:00:00:00:00:99 'e.get("random_mac")')" = True ] || fail "random MAC not flagged"
+[ "$(event_field "$primary_ip" 24:6f:28:00:00:01 '"Calling-Station-Id" in "\n".join(e.get("attrs",[]))')" = True ] || fail "request attributes not kept"
+first="$(event_field "$primary_ip" 24:6f:28:00:00:01 'c.get("first_seen")')"
+[ "${first:-0}" -gt 0 ] || fail "no first seen"
+pass "events show vendor, random-MAC flag, hostname, IP, first seen and the request attributes"
+docker restart "$id-primary" >/dev/null
+wait_healthy "$id-primary"
+api "$primary_ip" GET /api/devices >/dev/null
+python3 -c 'import json,sys; d=[x for x in json.load(open(sys.argv[1])) if x["mac"]=="24:6f:28:00:00:01"][0]; c=d["client"]; assert c["first_seen"]==int(sys.argv[2]) and c["hostname"]=="shellyplug-s-1A2B3C", c' "$work/body" "$first" \
+    || fail "client details lost on restart: $(cat "$work/body")"
+pass "first seen and hostname survive a restart"
+
 echo "== CoA disconnect against a fake WLC"
 docker run -d --name "$id-wlc" --network "$net" --ip "$wlc_ip" -v "$here:/s:ro" python:3-alpine \
     python3 /s/fake-wlc-coa.py "$secret" >/dev/null
@@ -221,6 +256,18 @@ out="$(simulate_mac "$replica_ip" IoT 24:6f:28:00:00:01)"
 grep -q 'Tunnel-Private-Group-Id 111' <<<"$out" || fail "replica does not know the iPSK device: $out"
 grep -q '^Access-Reject' <<<"$(simulate_mac "$replica_ip" IoT 24:6f:28:00:00:02)" || fail "replica accepts the blocked device"
 pass "iPSK devices and defaults synced to the replica"
+simulate_acct "$replica_ip" IoT 24:6f:28:00:00:09 esp-replica-client 10.10.12.9 >/dev/null
+for _ in $(seq 1 20); do
+    [ "$(event_field "$primary_ip" 24:6f:28:00:00:09 'e.get("node")')" = proxmox ] && break
+    sleep 1
+done
+[ "$(event_field "$primary_ip" 24:6f:28:00:00:09 'e.get("node")')" = proxmox ] || fail "replica's authentication not shown on the primary"
+for _ in $(seq 1 20); do
+    [ "$(event_field "$primary_ip" 24:6f:28:00:00:09 'c.get("hostname")')" = esp-replica-client ] && break
+    sleep 1
+done
+[ "$(event_field "$primary_ip" 24:6f:28:00:00:09 'c.get("hostname")')" = esp-replica-client ] || fail "replica's client details not on the primary"
+pass "authentications and client details seen by the replica appear on the primary"
 
 echo "== revocation reaches the replica"
 api "$primary_ip" GET /api/psks >/dev/null

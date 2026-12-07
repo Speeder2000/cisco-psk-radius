@@ -4,12 +4,14 @@
 //! and primary/replica redundancy, in one container.
 
 mod auth;
+mod clientinfo;
 mod coa;
 mod config;
 mod easypsk;
 mod ipsk;
 mod keys;
 mod keysetup;
+mod oui;
 mod radius;
 mod server;
 mod sim;
@@ -35,8 +37,9 @@ USAGE:
   easypsk healthcheck      exit 0 if the local server is healthy (Docker HEALTHCHECK)
   easypsk simulate --server HOST[:PORT] --secret SECRET --ssid SSID --passphrase PASSPHRASE
                            send an EasyPSK Access-Request like a controller would
-  easypsk simulate --server HOST[:PORT] --secret SECRET --ssid SSID --mac MAC
-                           send an iPSK (MAC filtering) Access-Request
+  easypsk simulate --server HOST[:PORT] --secret SECRET --ssid SSID --mac MAC [--hostname NAME] [--ip IP]
+                           send an iPSK (MAC filtering) Access-Request, then optionally
+                           accounting with the client's hostname and IP
 
 See README.md for the environment variables.";
 
@@ -150,6 +153,9 @@ fn serve() -> Result<()> {
     let shared = Arc::new(Shared::new(cfg, store, keys));
     shared.bootstrap()?;
     shared.reload()?;
+    if let Err(e) = shared.load_clients() {
+        tracing::warn!("could not load saved client details: {e:#}");
+    }
     rt.block_on(run(shared))
 }
 
@@ -170,6 +176,23 @@ async fn run(shared: Arc<Shared>) -> Result<()> {
         });
     }
 
+    {
+        // Saves first/last seen and other client details every 30 s.
+        let s = shared.clone();
+        tasks.spawn(async move {
+            let mut t = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                t.tick().await;
+                let s2 = s.clone();
+                match tokio::task::spawn_blocking(move || s2.save_clients()).await {
+                    Ok(Err(e)) => tracing::warn!("saving client details: {e:#}"),
+                    Err(e) => tracing::warn!("saving client details: {e}"),
+                    Ok(Ok(())) => {}
+                }
+            }
+        });
+    }
+
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => tracing::info!("interrupted, stopping"),
@@ -178,6 +201,9 @@ async fn run(shared: Arc<Shared>) -> Result<()> {
             // A listener only returns on a fatal error (e.g. the port is taken).
             res.context("task panicked")?.context("service stopped")?;
         }
+    }
+    if let Err(e) = shared.save_clients() {
+        tracing::warn!("saving client details: {e:#}");
     }
     Ok(())
 }

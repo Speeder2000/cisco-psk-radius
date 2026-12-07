@@ -8,18 +8,22 @@
 //! certificate between the nodes. Passphrases inside are AES-GCM sealed. The
 //! replica keeps its copy in its own SQLite file, so it keeps answering RADIUS
 //! with the last good data while the primary is down, including across restarts.
+//!
+//! The other way, the replica posts its recent authentications and what it
+//! learned about clients to `POST /api/sync/report`, signed the same way, so
+//! the primary's UI shows every node's activity (and can add those devices).
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::config::Config;
 use crate::keys::Keys;
-use crate::state::{ReplicaSeen, Shared};
+use crate::state::{AuthEvent, ClientSeen, ReplicaSeen, Shared};
 use crate::store::{SNAPSHOT_FORMAT, Snapshot, now};
 
 pub const SIGNATURE_HEADER: &str = "x-easypsk-signature";
@@ -38,14 +42,7 @@ pub async fn serve_snapshot(
     headers: HeaderMap,
     Query(q): Query<SnapshotQuery>,
 ) -> Response {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    let authorized = token.is_some_and(|t| {
-        subtle::ConstantTimeEq::ct_eq(t.as_bytes(), shared.keys.sync_token().as_bytes()).into()
-    });
-    if !authorized {
+    if !sync_token_ok(&shared, &headers) {
         tracing::warn!(%peer, "rejected snapshot request with a wrong sync token (different master key?)");
         return (
             StatusCode::UNAUTHORIZED,
@@ -111,6 +108,133 @@ pub async fn serve_snapshot(
         body,
     )
         .into_response()
+}
+
+/// Replica → primary: activity since the last report.
+#[derive(Serialize, Deserialize)]
+pub struct Report {
+    pub node: String,
+    pub generated_at: i64,
+    pub events: Vec<AuthEvent>,
+    pub clients: Vec<(String, ClientSeen)>,
+}
+
+fn sync_token_ok(shared: &Shared, headers: &HeaderMap) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|t| {
+            subtle::ConstantTimeEq::ct_eq(t.as_bytes(), shared.keys.sync_token().as_bytes()).into()
+        })
+}
+
+/// Primary side: `POST /api/sync/report`.
+pub async fn receive_report(
+    State(shared): State<Arc<Shared>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !sync_token_ok(&shared, &headers) {
+        tracing::warn!(%peer, "rejected report with a wrong sync token");
+        return (StatusCode::UNAUTHORIZED, "bad sync token").into_response();
+    }
+    if shared.cfg.role != crate::config::Role::Primary {
+        return (StatusCode::CONFLICT, "this node is a replica").into_response();
+    }
+    let sig = headers
+        .get(SIGNATURE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !shared.keys.verify(&body, sig) {
+        return (StatusCode::UNAUTHORIZED, "report signature does not verify").into_response();
+    }
+    let report: Report = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("bad report: {e}")).into_response(),
+    };
+    if (now() - report.generated_at).unsigned_abs() > shared.cfg.sync_max_skew.as_secs() {
+        return (StatusCode::BAD_REQUEST, "report too old: check NTP").into_response();
+    }
+    let node: String = report.node.chars().take(64).collect();
+    let events: Vec<AuthEvent> = report
+        .events
+        .into_iter()
+        .take(500)
+        .map(|mut e| {
+            e.node = node.clone();
+            e
+        })
+        .collect();
+    let clients: Vec<_> = report
+        .clients
+        .into_iter()
+        .take(5000)
+        .filter_map(|(m, c)| crate::easypsk::parse_mac(m.as_bytes()).map(|m| (m, c)))
+        .collect();
+    tracing::debug!(%node, events = events.len(), clients = clients.len(), "report from replica");
+    shared.merge_events(events);
+    shared.merge_clients(clients);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Replica side: what to report next.
+#[derive(Default)]
+struct ReportCursor {
+    last_seq: u64,
+    clients_since: i64,
+}
+
+async fn report_once(
+    shared: &Arc<Shared>,
+    client: &reqwest::Client,
+    base: &str,
+    cur: &mut ReportCursor,
+) -> Result<()> {
+    let started = now();
+    let events: Vec<AuthEvent> = shared
+        .events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|e| e.seq > cur.last_seq)
+        .take(200)
+        .cloned()
+        .collect();
+    let clients: Vec<(String, ClientSeen)> = shared
+        .seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, c)| c.updated_at >= cur.clients_since)
+        .take(2000)
+        .map(|(m, c)| (crate::easypsk::format_mac(m), c.clone()))
+        .collect();
+    if events.is_empty() && clients.is_empty() {
+        return Ok(());
+    }
+    let max_seq = events.iter().map(|e| e.seq).max().unwrap_or(cur.last_seq);
+    let body = serde_json::to_vec(&Report {
+        node: shared.cfg.node_name.clone(),
+        generated_at: started,
+        events,
+        clients,
+    })?;
+    let resp = client
+        .post(format!("{base}/api/sync/report"))
+        .bearer_auth(shared.keys.sync_token())
+        .header(SIGNATURE_HEADER, shared.keys.sign(&body))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!("primary refused the activity report: {}", resp.status());
+    }
+    cur.last_seq = max_seq;
+    cur.clients_since = started;
+    Ok(())
 }
 
 /// Checks a fetched body and decides what to do with it.
@@ -254,6 +378,8 @@ pub async fn run_replica(shared: Arc<Shared>) {
         .clone()
         .expect("replica has a primary URL");
     let client = http_client();
+    let mut cursor = ReportCursor::default();
+    let mut report_error = false;
     let mut interval = tokio::time::interval(shared.cfg.sync_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tracing::info!(primary = %base, every = ?shared.cfg.sync_interval, "replica sync started");
@@ -261,6 +387,16 @@ pub async fn run_replica(shared: Arc<Shared>) {
         interval.tick().await;
         let t = now();
         let result = sync_once(&shared, &client, &base).await;
+        if result.is_ok() {
+            match report_once(&shared, &client, &base, &mut cursor).await {
+                Ok(()) => report_error = false,
+                Err(e) if !report_error => {
+                    report_error = true;
+                    tracing::warn!("could not send recent activity to the primary: {e:#}");
+                }
+                Err(_) => {}
+            }
+        }
         let mut st = shared.sync.lock().unwrap_or_else(|e| e.into_inner());
         st.last_attempt = Some(t);
         match result {

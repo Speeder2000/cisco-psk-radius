@@ -72,6 +72,7 @@ aaa group server radius IPSK
 !
 radius-server dead-criteria time 5 tries 3
 aaa authorization network IPSK-AUTHZ group IPSK
+aaa accounting network IPSK-ACCT start-stop group IPSK
 !
 ! lets the server disconnect a client so it reconnects with a new PSK/VLAN
 aaa server radius dynamic-author
@@ -94,6 +95,12 @@ wireless profile policy IoT-POLICY
  no central switching
  central authentication
  vlan <default VLAN>
+ ! optional: send hostname, DHCP vendor class, IP and user agent in accounting,
+ ! shown next to each client in the web UI
+ accounting-list IPSK-ACCT
+ dhcp-tlv-caching
+ http-tlv-caching
+ radius-profiling
  no shutdown
 !
 ! FlexConnect: every VLAN a PSK can assign must be in the flex profile
@@ -103,6 +110,8 @@ wireless profile flex <flex-profile>
  vlan-name vlan112
   vlan-id 112
 ```
+
+To show the AP's name instead of its MAC next to each client, add `radius-server attribute wireless authentication call-station-id ap-name-ssid` (and the same for `accounting`).
 
 Use WPA2 only (no SAE/WPA3 transition): iPSK with SAE depends on the release, and many IoT radios fail in transition mode. The AP switch ports must trunk every VLAN.
 
@@ -157,7 +166,16 @@ In the primary's web UI:
 For **iPSK**, also:
 
 3. Pick the SSID's **default PSK** in the SSIDs table and click *Save*. Unlisted clients get it; with none, they are rejected.
-4. Add **devices**: a MAC, a name and the PSK it should get. The easiest way is to let the device try to connect, then click *Add* next to it under *Recent authentications*. Keep *Reconnect it now* ticked to move it immediately. Untick *Allowed* to block a device.
+4. Add **devices**: a MAC, a name and the PSK it should get. The easiest way is to let the device try to connect, then click *Add* next to it under *Recent authentications* (the name is prefilled with its hostname, if known). Keep *Reconnect it now* ticked to move it immediately. Untick *Allowed* to block a device.
+
+*Recent authentications* shows, for each client, what helps identify it:
+- the **vendor** from the MAC prefix, or *random MAC* for a phone or laptop using a private address
+- the **AP** it joined
+- once the WLC sends accounting with RADIUS profiling (section 3a): **hostname**, **IP address**, **DHCP vendor class** (e.g. `udhcp` on ESP-based devices) and the WLC's **device type**
+- **first and last seen** (kept in this node's database across restarts)
+- **Details**: every attribute the WLC sent in the request and in its last accounting packet, secrets hidden
+
+Replicas send their authentications and client details to the primary on every sync, so the primary's list covers every node, and you add devices there wherever the client connected.
 
 Example matching a local/cloud IoT split: PSKs `iot-cloud` (VLAN 112) and `iot-local` (VLAN 111, extra AVPair `private-group-id=iot-local`) with the same passphrase, `iot-cloud` as the default, and each local-control device listed with `iot-local`.
 

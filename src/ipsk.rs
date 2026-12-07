@@ -10,10 +10,9 @@
 use std::net::IpAddr;
 use std::time::Instant;
 
-use crate::easypsk::{accept_reply, format_mac, parse_mac};
+use crate::easypsk::{accept_reply, parse_mac};
 use crate::radius::{self, ACCESS_ACCEPT, ACCESS_REJECT, Packet, Reply};
-use crate::state::{AuthEvent, ClientSeen, IpskSource, Shared};
-use crate::store::now;
+use crate::state::{IpskSource, Shared};
 use crate::wpa::MacAddr;
 
 /// The client MAC: Calling-Station-Id, else User-Name, else User-Password.
@@ -32,34 +31,12 @@ pub fn handle(
     ssid: String,
     start: Instant,
 ) -> Vec<u8> {
-    let mut event = AuthEvent {
-        at: now(),
-        nas: nas.to_string(),
-        client_mac: String::new(),
-        ssid,
-        mode: "ipsk",
-        device: None,
-        result: "reject",
-        psk: None,
-        segment: None,
-        reason: String::new(),
-        micros: 0,
-    };
+    let (mut event, mac) = crate::clientinfo::begin_event(shared, pkt, secret, nas, "ipsk");
+    event.ssid = ssid;
 
-    let outcome = match client_mac(pkt, secret) {
+    let outcome = match mac {
         None => Err("no client MAC (Calling-Station-Id or User-Name)".to_string()),
         Some(mac) => {
-            event.client_mac = format_mac(&mac);
-            shared.saw_client(
-                mac,
-                ClientSeen {
-                    nas,
-                    calling_station_id: pkt
-                        .attr(radius::ATTR_CALLING_STATION_ID)
-                        .map(<[u8]>::to_vec),
-                    at: event.at,
-                },
-            );
             let cands = shared.candidates();
             match cands.ipsk_lookup(&event.ssid, &mac, event.at) {
                 Ok((c, source, device)) => {
@@ -80,7 +57,7 @@ pub fn handle(
 
     let out = match outcome {
         Ok((c, source)) => {
-            event.result = "accept";
+            event.result = "accept".into();
             event.psk = Some(match source {
                 IpskSource::Device => c.label.clone(),
                 IpskSource::Default => format!("{} (default)", c.label),

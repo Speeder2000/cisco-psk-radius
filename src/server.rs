@@ -226,6 +226,7 @@ pub async fn run_acct(shared: Arc<Shared>, sock: Arc<UdpSocket>) -> Result<()> {
             tracing::warn!(%src, "dropping Accounting-Request with a bad authenticator (wrong shared secret?)");
             continue;
         }
+        crate::clientinfo::accounting(&shared, &pkt, &secret);
         let status = pkt
             .attr(radius::ATTR_ACCT_STATUS_TYPE)
             .and_then(|v| v.try_into().ok())

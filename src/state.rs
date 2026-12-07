@@ -10,9 +10,9 @@
 
 use anyhow::Result;
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::auth::{Sessions, Throttle};
@@ -21,7 +21,7 @@ use crate::keys::Keys;
 use crate::store::{Store, now};
 use crate::wpa::{Handshake, MacAddr, Pmk, derive_pmk};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "lowercase")]
 pub enum Segment {
     None,
@@ -149,24 +149,43 @@ impl Candidates {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthEvent {
+    /// Unique per node and increasing, also across restarts (set by `record`).
+    #[serde(default)]
+    pub seq: u64,
+    /// The node that answered (set by `record`).
+    #[serde(default)]
+    pub node: String,
     pub at: i64,
+    /// The controller that asked.
     pub nas: String,
     pub client_mac: String,
     pub ssid: String,
     /// "easypsk" or "ipsk".
-    pub mode: &'static str,
+    pub mode: String,
     /// iPSK: the device's name, if listed.
     pub device: Option<String>,
-    pub result: &'static str,
+    /// "accept" or "reject".
+    pub result: String,
     pub psk: Option<String>,
     pub segment: Option<Segment>,
     pub reason: String,
     pub micros: u64,
+    /// The AP, from Called-Station-Id (its MAC, or its name if the WLC sends that).
+    #[serde(default)]
+    pub ap: Option<String>,
+    /// MAC vendor, if the MAC is not randomized.
+    #[serde(default)]
+    pub vendor: Option<String>,
+    #[serde(default)]
+    pub random_mac: bool,
+    /// Every request attribute, secrets masked (`radius::describe`).
+    #[serde(default)]
+    pub attrs: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncStatus {
     pub last_attempt: Option<i64>,
     pub last_success: Option<i64>,
@@ -174,13 +193,63 @@ pub struct SyncStatus {
     pub last_error: Option<String>,
 }
 
-/// Where a client last authenticated through this node (used to disconnect it).
-#[derive(Debug, Clone)]
+/// What the controllers told us about a client: where it last authenticated
+/// (used to disconnect it) and, from accounting, details that identify it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClientSeen {
-    pub nas: std::net::IpAddr,
+    /// The controller it last authenticated through.
+    pub nas: Option<std::net::IpAddr>,
     /// Calling-Station-Id exactly as the controller sent it.
-    pub calling_station_id: Option<Vec<u8>>,
+    pub calling_station_id: Option<String>,
+    /// Last authentication.
     pub at: i64,
+    /// The node that saw that authentication.
+    pub node: String,
+    pub ap: Option<String>,
+    pub ip: Option<String>,
+    /// DHCP option 12.
+    pub hostname: Option<String>,
+    /// DHCP option 60 (e.g. "udhcp 1.30.1", "android-dhcp-14").
+    pub dhcp_vendor: Option<String>,
+    pub user_agent: Option<String>,
+    /// The WLC's device classification (dc-profile-name and similar).
+    pub device_type: Option<String>,
+    /// The last Accounting-Request's attributes, secrets masked.
+    pub accounting: Vec<String>,
+    /// When details were last updated.
+    pub updated_at: i64,
+    /// First and last time any controller mentioned this client.
+    #[serde(default)]
+    pub first_seen: i64,
+    #[serde(default)]
+    pub last_seen: i64,
+}
+
+impl ClientSeen {
+    /// Takes newer values from `other`, keeping ours where it has none.
+    pub fn merge(&mut self, other: ClientSeen) {
+        if other.first_seen > 0 && (self.first_seen == 0 || other.first_seen < self.first_seen) {
+            self.first_seen = other.first_seen;
+        }
+        self.last_seen = self.last_seen.max(other.last_seen);
+        if other.at >= self.at && other.nas.is_some() {
+            self.nas = other.nas;
+            self.calling_station_id = other.calling_station_id;
+            self.at = other.at;
+            self.node = other.node;
+        }
+        if other.updated_at < self.updated_at {
+            return;
+        }
+        macro_rules! take {
+            ($($f:ident),*) => { $( if other.$f.is_some() { self.$f = other.$f; } )* };
+        }
+        take!(ap, ip, hostname, dhcp_vendor, user_agent, device_type);
+        if !other.accounting.is_empty() {
+            self.accounting = other.accounting;
+        }
+        self.updated_at = other.updated_at;
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -198,9 +267,12 @@ pub struct Shared {
     pub candidates: RwLock<Arc<Candidates>>,
     reload_lock: Mutex<()>,
     pub events: Mutex<VecDeque<AuthEvent>>,
+    next_seq: AtomicU64,
     pub radius_up: AtomicBool,
     pub sync: Mutex<SyncStatus>,
     pub seen: Mutex<HashMap<MacAddr, ClientSeen>>,
+    /// Clients changed since the last save to the database.
+    pub seen_dirty: Mutex<std::collections::HashSet<MacAddr>>,
     pub replicas: Mutex<HashMap<String, ReplicaSeen>>,
     pub started_at: i64,
     pub sessions: Mutex<Sessions>,
@@ -210,6 +282,18 @@ pub struct Shared {
 }
 
 const MAX_EVENTS: usize = 500;
+const MAX_CLIENTS: usize = 20_000;
+
+/// Keeps the client table bounded: drops the least recently seen.
+fn prune(m: &mut HashMap<MacAddr, ClientSeen>) {
+    if m.len() <= MAX_CLIENTS {
+        return;
+    }
+    let mut seen: Vec<i64> = m.values().map(|c| c.last_seen).collect();
+    seen.sort_unstable();
+    let cutoff = seen[m.len() - MAX_CLIENTS * 9 / 10];
+    m.retain(|_, c| c.last_seen > cutoff);
+}
 
 impl Shared {
     pub fn new(cfg: Config, store: Store, keys: Keys) -> Self {
@@ -220,9 +304,17 @@ impl Shared {
             candidates: RwLock::new(Arc::new(Candidates::default())),
             reload_lock: Mutex::new(()),
             events: Mutex::new(VecDeque::with_capacity(MAX_EVENTS)),
+            // Starts at the boot time in microseconds, so it keeps increasing across restarts.
+            next_seq: AtomicU64::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_micros() as u64)
+                    .unwrap_or(1),
+            ),
             radius_up: AtomicBool::new(false),
             sync: Mutex::new(SyncStatus::default()),
             seen: Mutex::new(HashMap::new()),
+            seen_dirty: Mutex::new(Default::default()),
             replicas: Mutex::new(HashMap::new()),
             started_at: now(),
             sessions: Mutex::new(Sessions::default()),
@@ -432,7 +524,9 @@ impl Shared {
         tokio::task::spawn_blocking(move || me.reload()).await?
     }
 
-    pub fn record(&self, e: AuthEvent) {
+    pub fn record(&self, mut e: AuthEvent) {
+        e.seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        e.node = self.cfg.node_name.clone();
         let mut ev = self.events.lock().unwrap_or_else(|e| e.into_inner());
         if ev.len() == MAX_EVENTS {
             ev.pop_back();
@@ -440,13 +534,101 @@ impl Shared {
         ev.push_front(e);
     }
 
-    pub fn saw_client(&self, mac: MacAddr, seen: ClientSeen) {
-        let mut m = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if m.len() > 10_000 {
-            let cutoff = now() - 86_400;
-            m.retain(|_, s| s.at > cutoff);
+    /// Adds a replica's events (primary), newest first, skipping ones already held.
+    pub fn merge_events(&self, incoming: Vec<AuthEvent>) {
+        let mut ev = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        for e in incoming {
+            if !ev.iter().any(|x| x.seq == e.seq && x.node == e.node) {
+                ev.push_back(e);
+            }
         }
-        m.insert(mac, seen);
+        ev.make_contiguous()
+            .sort_by(|a, b| b.at.cmp(&a.at).then(b.seq.cmp(&a.seq)));
+        ev.truncate(MAX_EVENTS);
+    }
+
+    /// Updates what is known about a client.
+    pub fn update_client(&self, mac: MacAddr, f: impl FnOnce(&mut ClientSeen)) {
+        let t = now();
+        let mut m = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        prune(&mut m);
+        let entry = m.entry(mac).or_default();
+        f(entry);
+        entry.updated_at = t;
+        if entry.first_seen == 0 {
+            entry.first_seen = t;
+        }
+        entry.last_seen = t;
+        drop(m);
+        self.seen_dirty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mac);
+    }
+
+    /// Merges client details reported by another node.
+    pub fn merge_clients(&self, incoming: Vec<(MacAddr, ClientSeen)>) {
+        let mut m = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dirty = self.seen_dirty.lock().unwrap_or_else(|e| e.into_inner());
+        for (mac, c) in incoming {
+            match m.get_mut(&mac) {
+                Some(mine) => mine.merge(c),
+                None => {
+                    m.insert(mac, c);
+                }
+            }
+            dirty.insert(mac);
+        }
+        prune(&mut m);
+    }
+
+    /// Loads saved client details (at start).
+    pub fn load_clients(&self) -> Result<()> {
+        let rows = self.store.clients_seen()?;
+        let mut m = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        for (mac, json) in rows {
+            if let (Some(mac), Ok(c)) = (
+                crate::easypsk::parse_mac(mac.as_bytes()),
+                serde_json::from_str::<ClientSeen>(&json),
+            ) {
+                m.insert(mac, c);
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves changed client details to this node's database (not synced).
+    pub fn save_clients(&self) -> Result<()> {
+        let macs: Vec<MacAddr> = self
+            .seen_dirty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        if macs.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<(String, Option<String>)> = {
+            let m = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            macs.iter()
+                .map(|mac| {
+                    (
+                        crate::easypsk::format_mac(mac),
+                        m.get(mac)
+                            .map(|c| serde_json::to_string(c).expect("serializes")),
+                    )
+                })
+                .collect()
+        };
+        self.store.save_clients_seen(&rows)
+    }
+
+    pub fn client(&self, mac: &MacAddr) -> Option<ClientSeen> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(mac)
+            .cloned()
     }
 }
 
@@ -485,6 +667,48 @@ mod tests {
             expire_at: enabled_window.1,
             avpairs: vec![],
         })
+    }
+
+    #[test]
+    fn client_merge_keeps_newer_and_known_fields() {
+        let mut a = ClientSeen {
+            nas: Some("10.0.0.1".parse().unwrap()),
+            at: 100,
+            node: "a".into(),
+            hostname: Some("plug".into()),
+            ip: Some("10.0.11.5".into()),
+            updated_at: 100,
+            ..Default::default()
+        };
+        a.merge(ClientSeen {
+            nas: Some("10.0.0.2".parse().unwrap()),
+            at: 200,
+            node: "b".into(),
+            ip: Some("10.0.11.6".into()),
+            updated_at: 200,
+            ..Default::default()
+        });
+        assert_eq!(a.node, "b");
+        assert_eq!(a.nas, Some("10.0.0.2".parse().unwrap()));
+        assert_eq!(a.ip.as_deref(), Some("10.0.11.6"));
+        assert_eq!(
+            a.hostname.as_deref(),
+            Some("plug"),
+            "kept: the other side had none"
+        );
+        a.merge(ClientSeen {
+            nas: Some("10.0.0.9".parse().unwrap()),
+            at: 50,
+            hostname: Some("old".into()),
+            updated_at: 50,
+            ..Default::default()
+        });
+        assert_eq!(
+            a.nas,
+            Some("10.0.0.2".parse().unwrap()),
+            "older auth ignored"
+        );
+        assert_eq!(a.hostname.as_deref(), Some("plug"), "older details ignored");
     }
 
     #[test]

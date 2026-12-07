@@ -61,6 +61,12 @@ CREATE TABLE IF NOT EXISTS devices (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+-- What this node has seen of each client (first/last seen, hostname, ...).
+-- Local to the node: not part of the snapshot and not counted in `revision`.
+CREATE TABLE IF NOT EXISTS clients_seen (
+    mac  TEXT PRIMARY KEY,
+    info TEXT NOT NULL
+);
 "#;
 
 /// Columns added after 0.2, for databases created by an older version.
@@ -529,6 +535,30 @@ impl Store {
         }
         tx.commit()?;
         Ok(n > 0)
+    }
+
+    pub fn clients_seen(&self) -> Result<Vec<(String, String)>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT mac, info FROM clients_seen")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Upserts (or with `None`, deletes) client records. Does not bump the revision.
+    pub fn save_clients_seen(&self, rows: &[(String, Option<String>)]) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        for (mac, info) in rows {
+            match info {
+                Some(i) => tx.execute(
+                    "INSERT INTO clients_seen(mac, info) VALUES (?1, ?2) ON CONFLICT(mac) DO UPDATE SET info = excluded.info",
+                    params![mac, i],
+                )?,
+                None => tx.execute("DELETE FROM clients_seen WHERE mac = ?1", [mac])?,
+            };
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn clients(&self) -> Result<Vec<ClientRow>> {

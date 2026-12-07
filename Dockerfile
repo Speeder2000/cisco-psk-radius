@@ -8,6 +8,12 @@ ARG RUNTIME_IMAGE=debian:trixie-slim
 
 FROM ${RUST_IMAGE} AS builder
 WORKDIR /src
+# MAC vendor names (Wireshark's manuf list of IEEE registry data), reduced to
+# "XXXXXX<TAB>Name". Before COPY src so it is cached between builds. Optional: if the download fails the image just shows no vendors.
+RUN mkdir -p /out && { curl -fsSL --retry 3 https://www.wireshark.org/download/automated/data/manuf \
+      | awk -F'\t' '$1 ~ /^[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F] *$/ { gsub(/[: ]/,"",$1); gsub(/ +$/,"",$2); print $1"\t"$2 }' \
+      > /out/oui.txt && test "$(wc -l < /out/oui.txt)" -gt 10000 \
+      || { echo "warning: MAC vendor list unavailable" >&2; : > /out/oui.txt; }; }
 # Build dependencies first so source edits do not rebuild them.
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/ui.html \
@@ -24,6 +30,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && command -v setpriv
 COPY --from=builder /src/target/release/easypsk /usr/local/bin/easypsk
+COPY --from=builder /out/oui.txt /usr/share/easypsk/oui.txt
 COPY docker/entrypoint.sh /usr/local/bin/easypsk-entrypoint
 
 ENV EASYPSK_DATA_DIR=/data \
@@ -37,7 +44,7 @@ HEALTHCHECK --interval=30s --timeout=6s --start-period=20s --retries=3 \
     CMD ["/usr/local/bin/easypsk", "healthcheck"]
 
 LABEL org.opencontainers.image.title="easypsk-radius" \
-      org.opencontainers.image.description="RADIUS server for Cisco Catalyst EasyPSK with a web UI and primary/replica redundancy" \
+      org.opencontainers.image.description="RADIUS server for Cisco Catalyst iPSK and EasyPSK with a web UI and primary/replica redundancy" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.source="https://github.com/Speeder2000/easypsk-radius"
 

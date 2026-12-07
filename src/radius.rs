@@ -321,9 +321,13 @@ pub fn describe(attrs: &[(u8, Vec<u8>)]) -> Vec<String> {
         match *t {
             ATTR_USER_PASSWORD => out.push(format!("User-Password = <hidden, {} bytes>", v.len())),
             ATTR_MESSAGE_AUTHENTICATOR => out.push("Message-Authenticator = <present>".into()),
-            4 if v.len() == 4 => out.push(format!(
-                "NAS-IP-Address = {}.{}.{}.{}",
-                v[0], v[1], v[2], v[3]
+            4 | 8 if v.len() == 4 => out.push(format!(
+                "{} = {}.{}.{}.{}",
+                attr_name(*t).expect("named"),
+                v[0],
+                v[1],
+                v[2],
+                v[3]
             )),
             ATTR_VENDOR_SPECIFIC if v.len() >= 4 => {
                 let vendor = u32::from_be_bytes(v[..4].try_into().expect("len 4"));
@@ -344,10 +348,21 @@ pub fn describe(attrs: &[(u8, Vec<u8>)]) -> Vec<String> {
                             Some(i) => {
                                 let name = String::from_utf8_lossy(&val[..i]);
                                 let rest = &val[i + 1..];
+                                let tlv = (rest.len() >= 4
+                                    && u16::from_be_bytes([rest[2], rest[3]]) as usize
+                                        == rest.len() - 4)
+                                    .then(|| (u16::from_be_bytes([rest[0], rest[1]]), &rest[4..]));
                                 if name.trim().eq_ignore_ascii_case("psk") {
                                     format!(
                                         "Cisco-AVPair = \"{name}=<hidden, {} characters>\"",
                                         rest.len()
+                                    )
+                                } else if let Some((t, val)) = tlv
+                                    .filter(|_| ["dhcp-option", "http-tlv"].contains(&name.trim()))
+                                {
+                                    format!(
+                                        "Cisco-AVPair = \"{name}\" type {t} = {}",
+                                        show_value(val)
                                     )
                                 } else if rest.iter().all(|b| (0x20..=0x7e).contains(b)) {
                                     format!("Cisco-AVPair = {:?}", String::from_utf8_lossy(val))
@@ -402,6 +417,18 @@ pub fn encode_request(
     buf[2..4].copy_from_slice(&len.to_be_bytes());
     let ma = hmac_md5(secret, &buf);
     buf[ma_at + 2..ma_at + 18].copy_from_slice(&ma);
+    buf
+}
+
+/// Builds an Accounting-Request, Disconnect-Request or CoA-Request: the
+/// Message-Authenticator is computed with a zero Request Authenticator, which
+/// is then MD5 over the finished packet and the secret (RFC 2866, 5176, 3579).
+pub fn encode_signed_request(code: u8, id: u8, attrs: &[(u8, Vec<u8>)], secret: &[u8]) -> Vec<u8> {
+    let mut buf = encode_request(code, id, [0u8; 16], attrs, secret);
+    let mut h = Md5::new();
+    h.update(&buf);
+    h.update(secret);
+    buf[4..20].copy_from_slice(&h.finalize());
     buf
 }
 
@@ -579,6 +606,11 @@ mod tests {
                 (ATTR_VENDOR_SPECIFIC, cisco_vsa("psk", b"super-secret-pass")),
                 (ATTR_VENDOR_SPECIFIC, cisco_vsa("cisco-anonce", &[0u8; 32])),
                 (4, vec![10, 0, 0, 5]),
+                (8, vec![10, 10, 11, 7]),
+                (
+                    ATTR_VENDOR_SPECIFIC,
+                    cisco_vsa("dhcp-option", &[0, 12, 0, 4, b'p', b'l', b'u', b'g']),
+                ),
                 (61, 19u32.to_be_bytes().to_vec()),
             ],
             SECRET,
@@ -590,6 +622,8 @@ mod tests {
         assert!(d.contains("psk=<hidden, 17 characters>"), "{d}");
         assert!(!d.contains("super-secret"), "{d}");
         assert!(d.contains("NAS-IP-Address = 10.0.0.5"), "{d}");
+        assert!(d.contains("Framed-IP-Address = 10.10.11.7"), "{d}");
+        assert!(d.contains("\"dhcp-option\" type 12 = \"plug\""), "{d}");
         assert!(d.contains("NAS-Port-Type = 19"), "{d}");
         assert!(d.contains("\"cisco-anonce=\" 0x0000"), "{d}");
     }

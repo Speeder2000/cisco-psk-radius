@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::radius::{self, ACCESS_ACCEPT, ACCESS_REJECT, Packet, Reply};
-use crate::state::{AuthEvent, Candidate, Segment, Shared};
+use crate::state::{Candidate, Segment, Shared};
 use crate::store::now;
 use crate::wpa::{FrameError, Handshake, MacAddr, parse_m2};
 
@@ -89,18 +89,24 @@ pub fn request_ssid(pkt: &Packet) -> Option<String> {
     }
 }
 
-/// SSID from a Called-Station-Id of the form `<ap-mac>:<ssid>`.
-fn ssid_from_called_station(v: &str) -> Option<String> {
-    // aa-bb-cc-dd-ee-ff:SSID or aabbccddeeff:SSID or aa:bb:cc:dd:ee:ff:SSID
+/// Splits a Called-Station-Id `<ap>:<ssid>` into (AP, SSID). The AP is its MAC
+/// (`aa-bb-cc-dd-ee-ff`, `aabbccddeeff`, `aa:bb:cc:dd:ee:ff`) or, when the WLC is
+/// set to send it, its name (which must not contain ':').
+pub fn split_called_station(v: &str) -> Option<(String, String)> {
     for mac_len in [17, 12] {
         if v.len() > mac_len + 1
             && v.as_bytes()[mac_len] == b':'
             && parse_mac(&v.as_bytes()[..mac_len]).is_some()
         {
-            return Some(v[mac_len + 1..].to_string());
+            return Some((v[..mac_len].to_string(), v[mac_len + 1..].to_string()));
         }
     }
-    None
+    let (ap, ssid) = v.split_once(':')?;
+    (!ap.is_empty() && !ssid.is_empty()).then(|| (ap.to_string(), ssid.to_string()))
+}
+
+fn ssid_from_called_station(v: &str) -> Option<String> {
+    split_called_station(v).map(|(_, ssid)| ssid)
 }
 
 pub fn extract(pkt: &Packet, secret: &[u8]) -> Result<EasyPskRequest, Rejection> {
@@ -213,19 +219,8 @@ pub async fn handle(shared: &Arc<Shared>, pkt: Packet, secret: &[u8], nas: IpAdd
     {
         return crate::ipsk::handle(shared, &pkt, secret, nas, ssid, start);
     }
-    let mut event = AuthEvent {
-        at: now(),
-        nas: nas.to_string(),
-        client_mac: String::new(),
-        ssid: String::new(),
-        mode: "easypsk",
-        device: None,
-        result: "reject",
-        psk: None,
-        segment: None,
-        reason: String::new(),
-        micros: 0,
-    };
+    let (mut event, _) = crate::clientinfo::begin_event(shared, &pkt, secret, nas, "easypsk");
+    event.ssid = request_ssid(&pkt).unwrap_or_default();
 
     let outcome = match extract(&pkt, secret) {
         Err(r) => Err(r),
@@ -252,7 +247,7 @@ pub async fn handle(shared: &Arc<Shared>, pkt: Packet, secret: &[u8], nas: IpAdd
 
     let out = match outcome {
         Ok(c) => {
-            event.result = "accept";
+            event.result = "accept".into();
             event.psk = Some(c.label.clone());
             event.segment = Some(c.segment.clone());
             tracing::info!(ssid = %event.ssid, client = %event.client_mac, psk = %c.label, psk_id = c.psk_id, "Access-Accept");
@@ -341,6 +336,10 @@ mod tests {
             Some("Lab")
         );
         assert_eq!(ssid_from_called_station("Lab"), None);
+        assert_eq!(
+            split_called_station("AP-Kitchen:IoT"),
+            Some(("AP-Kitchen".into(), "IoT".into()))
+        );
     }
 
     #[test]

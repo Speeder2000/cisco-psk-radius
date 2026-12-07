@@ -4,7 +4,6 @@
 //! this server under `aaa server radius dynamic-author` with the same secret.
 
 use anyhow::{Context, Result, bail};
-use md5::{Digest, Md5};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -34,14 +33,7 @@ pub fn encode_disconnect(id: u8, calling_station_id: &[u8], secret: &[u8]) -> Ve
         (radius::ATTR_CALLING_STATION_ID, calling_station_id.to_vec()),
         (ATTR_EVENT_TIMESTAMP, ts),
     ];
-    // Message-Authenticator is computed with a zero Request Authenticator,
-    // which is then computed over the finished packet (RFC 5176 3.5, 3579 3.2).
-    let mut buf = radius::encode_request(DISCONNECT_REQUEST, id, [0u8; 16], &attrs, secret);
-    let mut h = Md5::new();
-    h.update(&buf);
-    h.update(secret);
-    buf[4..20].copy_from_slice(&h.finalize());
-    buf
+    radius::encode_signed_request(DISCONNECT_REQUEST, id, &attrs, secret)
 }
 
 fn error_cause(p: &Packet) -> Option<String> {
@@ -98,15 +90,10 @@ async fn send_one(addr: SocketAddr, req: &[u8], secret: &[u8]) -> Result<String>
 /// Disconnects `mac`: through the controller it last authenticated with on this
 /// node, otherwise through every controller listed by a single address.
 pub async fn disconnect(shared: &Shared, mac: &MacAddr) -> Result<Vec<Outcome>> {
-    let seen = shared
-        .seen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(mac)
-        .cloned();
+    let seen = shared.client(mac);
     let cands = shared.candidates();
-    let targets: Vec<IpAddr> = match &seen {
-        Some(s) => vec![s.nas],
+    let targets: Vec<IpAddr> = match seen.as_ref().and_then(|s| s.nas) {
+        Some(nas) => vec![nas],
         None => cands
             .clients
             .iter()
@@ -121,6 +108,7 @@ pub async fn disconnect(shared: &Shared, mac: &MacAddr) -> Result<Vec<Outcome>> 
     }
     let csid = seen
         .and_then(|s| s.calling_station_id)
+        .map(String::into_bytes)
         .unwrap_or_else(|| format_mac(mac).replace(':', "-").into_bytes());
     let mut out = Vec::new();
     for ip in targets {
@@ -150,6 +138,7 @@ pub async fn disconnect(shared: &Shared, mac: &MacAddr) -> Result<Vec<Outcome>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use md5::{Digest, Md5};
 
     #[test]
     fn disconnect_request_is_signed() {
