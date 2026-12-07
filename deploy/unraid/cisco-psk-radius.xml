@@ -1,0 +1,37 @@
+<?xml version="1.0"?>
+<!-- SPDX-License-Identifier: MIT -->
+<Container version="2">
+  <Name>cisco-psk-radius</Name>
+  <Repository>ghcr.io/speeder2000/cisco-psk-radius:latest</Repository>
+  <Registry>https://github.com/Speeder2000/cisco-psk-radius/pkgs/container/cisco-psk-radius</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/Speeder2000/cisco-psk-radius/issues</Support>
+  <Project>https://github.com/Speeder2000/cisco-psk-radius</Project>
+  <Overview>RADIUS server for Cisco Catalyst iPSK (identity PSK, works with FlexConnect local switching) and EasyPSK: many WPA2 passphrases on one SSID, each mapped to its own VLAN or UDN. iPSK picks the key by device MAC, with a default key for unlisted devices. Includes a web UI to manage SSIDs and PSKs and primary/replica redundancy: run this container as the primary on one host and a second copy as a replica on another, and list both on the WLC. No passwords or keys go in these settings: on first start the log shows a setup code to create the web admin, controllers and their RADIUS secrets are added in the web UI, and a replica asks for the primary's master key in its own web UI. Everything (database, master key, web certificate) is stored in the appdata folder.</Overview>
+  <Category>Network:Other Security:</Category>
+  <WebUI>https://[IP]:[PORT:8443]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/Speeder2000/cisco-psk-radius/main/deploy/unraid/cisco-psk-radius.xml</TemplateURL>
+  <Icon/>
+  <ExtraParams>--restart=unless-stopped</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <Requires>A Cisco Catalyst 9800 WLC with a WPA2-Personal WLAN using MAC filtering (iPSK), or Easy-PSK with FT and PMF off (EasyPSK, IOS XE 17.5+). See docs/INSTALL.md.</Requires>
+  <Config Name="RADIUS authentication" Target="1812" Default="1812" Mode="udp" Description="Point the WLC's RADIUS authentication port here." Type="Port" Display="always" Required="true" Mask="false">1812</Config>
+  <Config Name="RADIUS accounting" Target="1813" Default="1813" Mode="udp" Description="Optional RADIUS accounting (logged only)." Type="Port" Display="always" Required="false" Mask="false">1813</Config>
+  <Config Name="Web UI (HTTPS)" Target="8443" Default="8443" Mode="tcp" Description="Management UI, and the port a replica syncs from. Keep it on your LAN or management network." Type="Port" Display="always" Required="true" Mask="false">8443</Config>
+  <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/cisco-psk-radius" Mode="rw" Description="Database (cisco-psk.db), master key (master.key) and web certificate (tls/). Back this folder up." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/cisco-psk-radius</Config>
+  <Config Name="Role" Target="CISCO_PSK_ROLE" Default="primary|replica" Mode="" Description="primary: you manage PSKs here. replica: read-only copy that syncs from the primary and keeps answering if the primary is down. To promote a replica, change this to primary and restart." Type="Variable" Display="always" Required="true" Mask="false">primary</Config>
+  <Config Name="Node name" Target="CISCO_PSK_NODE_NAME" Default="unraid" Mode="" Description="Name shown in the UI and the primary's replica list." Type="Variable" Display="always" Required="false" Mask="false">unraid</Config>
+  <Config Name="Primary URL (replica only)" Target="CISCO_PSK_PRIMARY_URL" Default="" Mode="" Description="Replica only: the primary's web address, e.g. https://10.0.20.10:8443. Leave empty on the primary. On first start the replica's web UI asks for the primary's master key." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Sync interval" Target="CISCO_PSK_SYNC_INTERVAL" Default="10" Mode="" Description="Replica only: seconds between checks with the primary (minimum 2)." Type="Variable" Display="advanced" Required="false" Mask="false">10</Config>
+  <Config Name="Require Message-Authenticator" Target="CISCO_PSK_REQUIRE_MESSAGE_AUTHENTICATOR" Default="true" Mode="" Description="Drop Access-Requests without Message-Authenticator (BlastRADIUS protection). Catalyst 9800 sends it; set false only for older controllers." Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
+  <Config Name="Web HTTPS" Target="CISCO_PSK_WEB_TLS" Default="true" Mode="" Description="Serve the UI over HTTPS with a self-signed certificate (appdata/tls; replace cert.pem and key.pem with your own). false = plain HTTP behind your own reverse proxy." Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
+  <Config Name="Certificate names" Target="CISCO_PSK_WEB_TLS_NAMES" Default="" Mode="" Description="Extra DNS names or IPs for the generated certificate, comma separated. Delete appdata/tls to regenerate." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Log RADIUS attributes" Target="CISCO_PSK_LOG_ATTRIBUTES" Default="false" Mode="" Description="true: log every attribute the WLC sends and the server answers (passwords and PSKs masked). For setup and troubleshooting; verbose." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
+  <Config Name="Log level" Target="CISCO_PSK_LOG" Default="info" Mode="" Description="info, debug or warn." Type="Variable" Display="advanced" Required="false" Mask="false">info</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User ID that owns the appdata files." Type="Variable" Display="advanced" Required="true" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group ID that owns the appdata files." Type="Variable" Display="advanced" Required="true" Mask="false">100</Config>
+</Container>

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>EasyPSK RADIUS</title>
+<title>Cisco PSK RADIUS</title>
 <style>
   :root {
     --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #657085; --line: #e3e6eb;
@@ -47,11 +47,16 @@
   .code { font-family: ui-monospace, monospace; font-size: 18px; letter-spacing: 1px; user-select: all; }
   header .user { margin-left: auto; display: flex; gap: 8px; align-items: center; }
   [hidden] { display: none !important; }
+  .sub { color: var(--muted); font-size: 12px; }
+  tr.details td { background: var(--bg); }
+  pre.attrs { margin: 4px 0 0; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+  dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0 0 8px; font-size: 12px; }
+  dl.kv dt { color: var(--muted); }
 </style>
 </head>
 <body>
 <header>
-  <h1>EasyPSK RADIUS</h1>
+  <h1>Cisco PSK RADIUS</h1>
   <span class="meta" id="hdr"></span>
   <span class="user" id="userBox" hidden><span class="muted" id="userName"></span><button id="pwBtn">Change password</button><button id="logoutBtn">Log out</button></span>
 </header>
@@ -59,7 +64,7 @@
 <section id="authBox" hidden>
   <form id="setupForm" hidden>
     <h2>First-time setup</h2>
-    <p class="muted" style="margin:0">Create the admin account. The setup code is printed in this container's log (Unraid: Docker tab → container icon → Logs; elsewhere: <code>docker logs easypsk-radius</code>).</p>
+    <p class="muted" style="margin:0">Create the admin account. The setup code is printed in this container's log (Unraid: Docker tab → container icon → Logs; elsewhere: <code>docker logs cisco-psk-radius</code>).</p>
     <label>Setup code<input name="setup_code" class="secret" autocomplete="off" required></label>
     <label>User name<input name="username" value="admin" autocomplete="username" required></label>
     <label>Password (at least 10 characters)<input name="password" type="password" autocomplete="new-password" required minlength="10"></label>
@@ -74,7 +79,7 @@
   </form>
   <div id="waitBox" hidden>
     <h2>Waiting for the primary</h2>
-    <p class="muted">This replica has not received any admin account from the primary yet. Check the container log: it needs <code>EASYPSK_PRIMARY_URL</code> pointing at the primary, and the primary must be reachable. Accounts are created on the primary and synced here.</p>
+    <p class="muted">This replica has not received any admin account from the primary yet. Check the container log: it needs <code>CISCO_PSK_PRIMARY_URL</code> pointing at the primary, and the primary must be reachable. Accounts are created on the primary and synced here.</p>
   </div>
 </section>
 
@@ -93,7 +98,7 @@
       </form>
       <div id="keyOut" hidden style="margin-top:10px">
         <div class="row"><span class="code" id="keyText"></span><button type="button" id="keyCopy">Copy</button><button type="button" id="keyHide">Hide</button></div>
-        <p class="muted" style="margin:6px 0 0">Paste it into the replica's web UI (set EASYPSK_ROLE=replica and EASYPSK_PRIMARY_URL first). Anyone with this key can read all PSKs: don't store it anywhere else except an offline backup.</p>
+        <p class="muted" style="margin:6px 0 0">Paste it into the replica's web UI (set CISCO_PSK_ROLE=replica and CISCO_PSK_PRIMARY_URL first). Anyone with this key can read all PSKs: don't store it anywhere else except an offline backup.</p>
       </div>
     </div>
   </section>
@@ -125,10 +130,11 @@
 
   <section>
     <h2>SSIDs</h2>
-    <p class="muted" style="margin-top:0">Add each EasyPSK WLAN exactly as it is broadcast (case-sensitive). The SSID is part of the key derivation, so a PSK only works on the SSID it belongs to.</p>
-    <table><thead><tr><th>SSID</th><th>Description</th><th>PSKs</th><th></th></tr></thead><tbody id="ssids"></tbody></table>
+    <p class="muted" style="margin-top:0">Add each WLAN exactly as it is broadcast (case-sensitive). <b>EasyPSK</b>: the server finds the PSK from the client's handshake (central switching only). <b>iPSK</b>: the PSK is chosen by the client's MAC address (works with FlexConnect local switching): listed devices get their own PSK, everything else gets the SSID's default PSK, or is rejected if there is none.</p>
+    <table><thead><tr><th>SSID</th><th>Description</th><th>Mode</th><th>Default PSK (iPSK)</th><th>PSKs</th><th></th></tr></thead><tbody id="ssids"></tbody></table>
     <form class="grid writes" id="ssidForm" style="margin-top:12px">
       <label>SSID<input name="ssid_name" maxlength="32" required></label>
+      <label>Mode<select name="mode"><option value="ipsk">iPSK (MAC lookup)</option><option value="easypsk">EasyPSK (handshake)</option></select></label>
       <label>Description<input name="description" maxlength="200"></label>
       <div><button class="primary">Add SSID</button></div>
     </form>
@@ -150,6 +156,7 @@
       <label>Valid from<input name="valid_from" type="datetime-local"></label>
       <label>Expires (optional)<input name="expire_at" type="datetime-local"></label>
       <label>Note<input name="note" maxlength="500"></label>
+      <label style="grid-column:span 2">Extra Cisco-AVPairs, one per line (optional)<textarea name="avpairs" rows="2" placeholder="private-group-id=iot-local" class="secret"></textarea></label>
       <label class="row" style="flex-direction:row;align-items:center"><input type="checkbox" name="enabled" checked style="width:auto"> Enabled</label>
       <div class="row"><button class="primary" id="pskSubmit">Add PSK</button><button type="button" id="pskCancel" style="display:none">Cancel</button></div>
     </form>
@@ -171,9 +178,29 @@
   </section>
 
   <section>
-    <div class="row" style="justify-content:space-between"><h2>Recent authentications (this node)</h2><span class="muted">refreshes every 5 s</span></div>
+    <div class="row" style="justify-content:space-between">
+      <h2>Devices (iPSK)</h2>
+      <input id="filterDev" placeholder="Filter…" style="width:180px">
+    </div>
+    <p class="muted" style="margin-top:0">Clients of an iPSK SSID that need a PSK other than the SSID's default. Use “Add” in Recent authentications to list a client that has tried to connect. A blocked device is rejected.</p>
+    <table><thead><tr><th>Name</th><th>MAC address</th><th>Hostname / IP</th><th>PSK</th><th>State</th><th>First seen</th><th>Last seen</th><th></th></tr></thead><tbody id="devices"></tbody></table>
+    <form class="grid writes" id="devForm" style="margin-top:12px">
+      <input type="hidden" name="dev_id">
+      <label>MAC address<input name="mac" class="secret" placeholder="24:6f:28:aa:bb:cc" required maxlength="17"></label>
+      <label>Name<input name="name" maxlength="64"></label>
+      <label>PSK<select name="psk_id"></select></label>
+      <label>Note<input name="note" maxlength="500"></label>
+      <label class="row" style="flex-direction:row;align-items:center"><input type="checkbox" name="enabled" checked style="width:auto"> Allowed (untick to block)</label>
+      <label class="row" style="flex-direction:row;align-items:center" title="Sends a RADIUS Disconnect-Request (CoA) to the controller"><input type="checkbox" name="reconnect" checked style="width:auto"> Reconnect it now</label>
+      <div class="row"><button class="primary" id="devSubmit">Add device</button><button type="button" id="devCancel" hidden>Cancel</button></div>
+    </form>
+  </section>
+
+  <section>
+    <div class="row" style="justify-content:space-between"><h2 id="eventsTitle">Recent authentications</h2><span class="muted">refreshes every 5 s</span></div>
+    <p class="muted" style="margin-top:0">Hostname, IP and DHCP vendor appear once the WLC sends accounting with RADIUS profiling (see docs/INSTALL.md). <i>Details</i> shows every attribute the WLC sent.</p>
     <table>
-      <thead><tr><th>Time</th><th>Result</th><th>SSID</th><th>Client</th><th>PSK</th><th>Segment / reason</th><th>Controller</th><th>Time taken</th></tr></thead>
+      <thead><tr><th>Time</th><th>Result</th><th>Client</th><th>SSID</th><th>PSK</th><th>Segment / reason</th><th>Node · AP</th><th></th></tr></thead>
       <tbody id="events"></tbody>
     </table>
   </section>
@@ -182,7 +209,7 @@
 
 <script>
 "use strict";
-let state = { status: null, ssids: [], psks: [], clients: [], session: null };
+let state = { status: null, ssids: [], psks: [], clients: [], devices: [], session: null };
 const $ = (s) => document.querySelector(s);
 
 function el(tag, props = {}, ...children) {
@@ -222,7 +249,7 @@ const fmtTime = (t) => (t ? new Date(t * 1000).toLocaleString() : "—");
 const ago = (t) => {
   if (!t) return "never";
   const s = Math.max(0, Math.round(Date.now() / 1000 - t));
-  return s < 60 ? s + " s ago" : s < 3600 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago";
+  return s < 60 ? s + " s ago" : s < 3600 ? Math.round(s / 60) + " min ago" : s < 172800 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " days ago";
 };
 const toLocalInput = (t) => {
   if (!t) return "";
@@ -240,6 +267,7 @@ function renderStatus() {
   const stats = $("#stats");
   stats.replaceChildren(
     el("div", {}, el("b", {}, s.active_psks), el("span", {}, "active PSKs loaded")),
+    el("div", {}, el("b", {}, s.devices), el("span", {}, "devices")),
     el("div", {}, el("b", {}, s.revision), el("span", {}, "data revision")),
     el("div", { class: s.controllers ? "" : "bad" }, el("b", {}, s.controllers), el("span", {}, s.controllers ? "controllers" : "controllers: add one below")),
     el("div", {}, el("b", {}, `${s.radius.auth_port}/${s.radius.acct_port || "off"}`), el("span", {}, "RADIUS auth/acct ports")),
@@ -277,13 +305,27 @@ function renderStatus() {
 function renderSsids() {
   const counts = {};
   for (const p of state.psks) counts[p.ssid_id] = (counts[p.ssid_id] || 0) + 1;
-  $("#ssids").replaceChildren(...state.ssids.map((s) =>
-    el("tr", {},
+  $("#ssids").replaceChildren(...state.ssids.map((s) => {
+    const mode = el("select", { disabled: isReplica(), style: "width:auto" },
+      el("option", { value: "ipsk" }, "iPSK"), el("option", { value: "easypsk" }, "EasyPSK"));
+    mode.value = s.mode;
+    const def = el("select", { disabled: isReplica() },
+      el("option", { value: "" }, "none: reject unlisted clients"),
+      ...state.psks.filter((p) => p.ssid_id === s.id).map((p) => el("option", { value: p.id }, p.label)));
+    def.value = s.default_psk_id ?? "";
+    const sync = () => { def.disabled = isReplica() || mode.value !== "ipsk"; };
+    mode.addEventListener("change", sync); sync();
+    return el("tr", {},
       el("td", {}, el("b", {}, s.name)),
       el("td", {}, s.description || ""),
+      el("td", {}, mode),
+      el("td", {}, def),
       el("td", { class: "num" }, counts[s.id] || 0),
-      el("td", {}, el("button", { class: "danger", disabled: isReplica(), onclick: () => delSsid(s, counts[s.id] || 0) }, "Delete")))));
-  if (!state.ssids.length) $("#ssids").append(el("tr", {}, el("td", { colSpan: 4, class: "muted" }, "No SSIDs yet. Add your EasyPSK WLAN first.")));
+      el("td", {}, el("div", { class: "row" },
+        el("button", { disabled: isReplica(), onclick: () => saveSsid(s, mode.value, def.value) }, "Save"),
+        el("button", { class: "danger", disabled: isReplica(), onclick: () => delSsid(s, counts[s.id] || 0) }, "Delete"))));
+  }));
+  if (!state.ssids.length) $("#ssids").append(el("tr", {}, el("td", { colSpan: 6, class: "muted" }, "No SSIDs yet. Add your WLAN first.")));
 
   for (const sel of [$("#pskForm [name=ssid_id]"), $("#filterSsid")]) {
     const keep = sel.value;
@@ -315,7 +357,7 @@ function renderPsks() {
       el("td", {}, p.ssid),
       el("td", { class: "secret" }, reveal ? (p.passphrase ?? "?") : "••••••••",
         el("button", { style: "margin-left:6px;padding:1px 6px", title: "Copy", onclick: () => navigator.clipboard.writeText(p.passphrase || "").then(() => toast("Copied")) }, "⧉")),
-      el("td", {}, segText(p.seg_type, p.seg_value)),
+      el("td", {}, segText(p.seg_type, p.seg_value), p.avpairs ? el("div", { class: "muted secret" }, p.avpairs) : null),
       el("td", {}, validity),
       el("td", {}, el("span", { class: "pill " + cls }, st)),
       el("td", {}, el("div", { class: "row" },
@@ -325,16 +367,72 @@ function renderPsks() {
   if (!list.length) $("#psks").append(el("tr", {}, el("td", { colSpan: 7, class: "muted" }, state.psks.length ? "No PSKs match the filter." : "No PSKs yet.")));
 }
 
+const join = (...xs) => xs.filter((x) => x != null && x !== "").join(" · ");
+const vendorText = (o) => (o.random_mac ? "random MAC (private address)" : o.vendor || "");
+
+// Name, MAC and identifying details of a client, for a table cell.
+function clientCell(mac, name, vendorish, c) {
+  c = c || {};
+  const title = name || c.hostname;
+  return el("td", {},
+    title ? el("b", {}, title) : null,
+    el("div", { class: "secret" + (title ? " sub" : "") }, mac || "—"),
+    el("div", { class: "sub" }, join(vendorText(vendorish), c.device_type, c.hostname && c.hostname !== title ? c.hostname : null, c.ip, c.dhcp_vendor)));
+}
+
+function kv(pairs) {
+  const dl = el("dl", { class: "kv" });
+  for (const [k, v] of pairs) if (v != null && v !== "") dl.append(el("dt", {}, k), el("dd", { style: "margin:0" }, v));
+  return dl;
+}
+
+const openDetails = new Set();
+
 async function loadEvents() {
   if (!state.session || !state.session.authenticated) return;
   try {
     const ev = await api("/api/events");
-    $("#events").replaceChildren(...ev.slice(0, 100).map((e) => el("tr", {},
-      el("td", {}, fmtTime(e.at)),
-      el("td", {}, el("span", { class: "pill " + (e.result === "accept" ? "ok" : "bad") }, e.result)),
-      el("td", {}, e.ssid), el("td", { class: "secret" }, e.client_mac), el("td", {}, e.psk || ""),
-      el("td", {}, e.result === "accept" ? (e.segment ? segText(e.segment.type, e.segment.value || "") : "") : e.reason),
-      el("td", {}, e.nas), el("td", { class: "num" }, (e.micros / 1000).toFixed(1) + " ms"))));
+    const known = new Map(state.devices.map((d) => [d.mac, d]));
+    const nodes = new Set(ev.map((e) => e.node));
+    $("#eventsTitle").textContent = isReplica() ? "Recent authentications (this replica)" : nodes.size > 1 ? "Recent authentications (all nodes)" : "Recent authentications";
+    const rows = [];
+    for (const e of ev.slice(0, 100)) {
+      const dev = known.get(e.client_mac);
+      const c = e.client || {};
+      const key = e.node + "/" + e.seq;
+      let action = null;
+      if (e.mode === "ipsk" && e.client_mac && !isReplica())
+        action = dev ? el("button", { onclick: () => editDevice(dev) }, "Edit")
+                     : el("button", { onclick: () => newDevice(e.client_mac, c.hostname) }, "Add");
+      const toggle = el("button", { onclick: () => { openDetails.has(key) ? openDetails.delete(key) : openDetails.add(key); loadEvents(); } }, openDetails.has(key) ? "Hide" : "Details");
+      rows.push(el("tr", {},
+        el("td", {}, fmtTime(e.at)),
+        el("td", {}, el("span", { class: "pill " + (e.result === "accept" ? "ok" : "bad") }, e.result)),
+        clientCell(e.client_mac, e.device, e, c),
+        el("td", {}, e.ssid, el("div", { class: "sub" }, e.mode === "ipsk" ? "iPSK" : "EasyPSK")),
+        el("td", {}, e.psk || ""),
+        el("td", {}, e.result === "accept" ? (e.segment ? segText(e.segment.type, e.segment.value || "") : "") : e.reason),
+        el("td", {}, e.node, el("div", { class: "sub" }, e.ap ? "AP " + e.ap : "")),
+        el("td", {}, el("div", { class: "row" }, action, toggle))));
+      if (openDetails.has(key)) {
+        rows.push(el("tr", { class: "details" }, el("td", { colSpan: 8 },
+          kv([
+            ["First seen", c.first_seen ? fmtTime(c.first_seen) : null],
+            ["Last seen", c.last_seen ? `${fmtTime(c.last_seen)} (${ago(c.last_seen)})` : null],
+            ["Answered by", `${e.node} in ${(e.micros / 1000).toFixed(1)} ms`],
+            ["Controller", e.nas],
+            ["AP", e.ap],
+            ["Vendor", vendorText(e)],
+            ["Hostname", c.hostname], ["IP address", c.ip], ["DHCP vendor class", c.dhcp_vendor],
+            ["Device type (WLC)", c.device_type], ["User agent", c.user_agent],
+          ]),
+          el("div", { class: "sub" }, "Attributes in this request (secrets hidden)"),
+          el("pre", { class: "attrs secret" }, (e.attrs || []).join("\n") || "—"),
+          c.accounting && c.accounting.length ? el("div", { class: "sub", style: "margin-top:8px" }, "Last accounting from the WLC") : null,
+          c.accounting && c.accounting.length ? el("pre", { class: "attrs secret" }, c.accounting.join("\n")) : null)));
+      }
+    }
+    $("#events").replaceChildren(...rows);
     if (!ev.length) $("#events").append(el("tr", {}, el("td", { colSpan: 8, class: "muted" }, "Nothing yet.")));
   } catch (e) { /* keep last view */ }
 }
@@ -353,10 +451,89 @@ function renderClients() {
   if (!state.clients.length) $("#clients").append(el("tr", {}, el("td", { colSpan: 4, class: "bad" }, "No controllers yet: RADIUS requests are ignored until you add one.")));
 }
 
+function renderDevices() {
+  const ft = $("#filterDev").value.toLowerCase();
+  const list = state.devices.filter((d) => !ft || (d.name + " " + d.mac + " " + (d.psk || "") + " " + d.note).toLowerCase().includes(ft));
+  $("#devices").replaceChildren(...list.map((d) => { const c = d.client || {}; return el("tr", { class: d.enabled ? "" : "off", title: d.note || "" },
+    el("td", {}, el("b", {}, d.name || "—"), d.note ? el("div", { class: "muted" }, d.note) : null),
+    el("td", {}, el("div", { class: "secret" }, d.mac), el("div", { class: "sub" }, join(vendorText(d), c.device_type))),
+    el("td", {}, c.hostname || "", el("div", { class: "sub" }, join(c.ip, c.dhcp_vendor))),
+    el("td", {}, d.psk_id == null ? el("span", { class: "muted" }, "SSID default") : (d.psk ?? "?")),
+    el("td", {}, el("span", { class: "pill " + (d.enabled ? "ok" : "bad") }, d.enabled ? "allowed" : "blocked")),
+    el("td", { title: c.first_seen ? fmtTime(c.first_seen) : "" }, c.first_seen ? new Date(c.first_seen * 1000).toLocaleDateString() : el("span", { class: "muted" }, "—")),
+    el("td", { title: c.last_seen ? fmtTime(c.last_seen) : "" }, c.last_seen ? ago(c.last_seen) : el("span", { class: "muted" }, "never"), c.last_node ? el("div", { class: "sub" }, c.last_node) : null),
+    el("td", {}, el("div", { class: "row" },
+      el("button", { disabled: isReplica(), onclick: () => editDevice(d) }, "Edit"),
+      el("button", { title: "Disconnect it so it reconnects with its current PSK", onclick: () => reconnect(d.mac) }, "Reconnect"),
+      el("button", { class: "danger", disabled: isReplica(), onclick: () => delDevice(d) }, "Delete")))); }));
+  if (!list.length) $("#devices").append(el("tr", {}, el("td", { colSpan: 8, class: "muted" }, state.devices.length ? "No devices match the filter." : "No devices yet.")));
+
+  const sel = $("#devForm [name=psk_id]");
+  const keep = sel.value;
+  const ipsk = new Set(state.ssids.filter((s) => s.mode === "ipsk").map((s) => s.id));
+  sel.replaceChildren(el("option", { value: "" }, "SSID default"),
+    ...state.psks.filter((p) => ipsk.has(p.ssid_id)).map((p) => el("option", { value: p.id }, `${p.label} (${p.ssid}${p.seg_type !== "none" ? ", " + segText(p.seg_type, p.seg_value) : ""})`)));
+  sel.value = keep;
+  if (sel.selectedIndex < 0) sel.selectedIndex = 0;
+}
+
+function showDisconnect(r, saved) {
+  if (!r) { toast(saved); return; }
+  const ok = r.filter((x) => x.ok).length;
+  const msg = r.map((x) => `${x.controller}: ${x.detail}`).join("; ");
+  toast(`${saved}${saved ? ". " : ""}Reconnect: ${msg}`, ok === 0);
+}
+
+async function reconnect(mac) {
+  try { showDisconnect(await api("/api/disconnect", { method: "POST", body: { mac } }), ""); } catch (e) { toast(e.message, true); }
+}
+
+async function delDevice(d) {
+  if (!confirm(`Remove device ${d.name || d.mac}? It will get the SSID's default PSK when it next connects.`)) return;
+  try { await api(`/api/devices/${d.id}`, { method: "DELETE" }); toast("Device removed"); loadAll(); } catch (e) { toast(e.message, true); }
+}
+
+function resetDevForm() {
+  const f = $("#devForm");
+  f.reset();
+  f.dev_id.value = "";
+  $("#devSubmit").textContent = "Add device";
+  $("#devCancel").hidden = true;
+}
+
+function newDevice(mac, hostname) {
+  resetDevForm();
+  $("#devForm").mac.value = mac;
+  $("#devForm").name.value = hostname || "";
+  $("#devForm").scrollIntoView({ behavior: "smooth" });
+  $("#devForm").name.focus();
+}
+
+function editDevice(d) {
+  const f = $("#devForm");
+  f.dev_id.value = d.id;
+  f.mac.value = d.mac;
+  f.name.value = d.name;
+  f.psk_id.value = d.psk_id ?? "";
+  f.note.value = d.note;
+  f.enabled.checked = d.enabled;
+  f.reconnect.checked = true;
+  $("#devSubmit").textContent = "Save";
+  $("#devCancel").hidden = false;
+  f.scrollIntoView({ behavior: "smooth" });
+}
+
+async function saveSsid(s, mode, def) {
+  try {
+    await api(`/api/ssids/${s.id}`, { method: "PUT", body: { description: s.description, mode, default_psk_id: def === "" ? null : Number(def) } });
+    toast("SSID saved"); loadAll();
+  } catch (e) { toast(e.message, true); loadAll(); }
+}
+
 async function loadAll() {
   try {
-    [state.status, state.ssids, state.psks, state.clients] = await Promise.all([api("/api/status"), api("/api/ssids"), api("/api/psks"), api("/api/clients")]);
-    renderStatus(); renderSsids(); renderPsks(); renderClients();
+    [state.status, state.ssids, state.psks, state.clients, state.devices] = await Promise.all([api("/api/status"), api("/api/ssids"), api("/api/psks"), api("/api/clients"), api("/api/devices")]);
+    renderStatus(); renderSsids(); renderPsks(); renderClients(); renderDevices();
   } catch (e) { if (state.session && state.session.authenticated) toast(e.message, true); }
 }
 
@@ -438,8 +615,8 @@ $("#loginForm").addEventListener("submit", async (ev) => {
 
 $("#logoutBtn").addEventListener("click", async () => {
   await fetch("/api/logout", { method: "POST" }).catch(() => {});
-  state.psks = []; state.clients = [];
-  $("#psks").replaceChildren(); $("#clients").replaceChildren(); hideKey();
+  state.psks = []; state.clients = []; state.devices = [];
+  $("#psks").replaceChildren(); $("#clients").replaceChildren(); $("#devices").replaceChildren(); hideKey();
   refreshSession();
 });
 
@@ -519,6 +696,7 @@ function editPsk(p) {
   f.valid_from.value = toLocalInput(p.valid_from);
   f.expire_at.value = toLocalInput(p.expire_at);
   f.note.value = p.note;
+  f.avpairs.value = p.avpairs || "";
   f.enabled.checked = p.enabled;
   $("#pskFormTitle").textContent = `Edit PSK "${p.label}"`;
   $("#pskSubmit").textContent = "Save";
@@ -546,7 +724,7 @@ $("#ssidForm").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const f = ev.target;
   try {
-    await api("/api/ssids", { method: "POST", body: { name: f.ssid_name.value, description: f.description.value } });
+    await api("/api/ssids", { method: "POST", body: { name: f.ssid_name.value, mode: f.mode.value, description: f.description.value } });
     f.reset(); toast("SSID added"); loadAll();
   } catch (e) { toast(e.message, true); }
 });
@@ -564,12 +742,34 @@ $("#pskForm").addEventListener("submit", async (ev) => {
     expire_at: fromLocalInput(f.expire_at.value),
     enabled: f.enabled.checked,
     note: f.note.value,
+    avpairs: f.avpairs.value,
   };
   try {
     if (f.psk_id.value) await api(`/api/psks/${f.psk_id.value}`, { method: "PUT", body });
     else await api("/api/psks", { method: "POST", body });
     toast(f.psk_id.value ? "PSK saved" : "PSK added");
     resetPskForm(); loadAll();
+  } catch (e) { toast(e.message, true); }
+});
+
+$("#filterDev").addEventListener("input", renderDevices);
+$("#devCancel").addEventListener("click", resetDevForm);
+$("#devForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  const body = {
+    mac: f.mac.value.trim(),
+    name: f.name.value,
+    psk_id: f.psk_id.value === "" ? null : Number(f.psk_id.value),
+    note: f.note.value,
+    enabled: f.enabled.checked,
+    reconnect: f.reconnect.checked,
+  };
+  try {
+    const editing = f.dev_id.value;
+    const r = editing ? await api(`/api/devices/${editing}`, { method: "PUT", body }) : await api("/api/devices", { method: "POST", body });
+    showDisconnect(r && r.disconnect, editing ? "Device saved" : "Device added");
+    resetDevForm(); loadAll();
   } catch (e) { toast(e.message, true); }
 });
 

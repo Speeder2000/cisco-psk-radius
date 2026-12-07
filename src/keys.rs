@@ -19,7 +19,7 @@ use std::path::Path;
 
 use crate::config::{Config, Role};
 
-const AAD: &[u8] = b"easypsk-passphrase-v1";
+const AAD: &[u8] = b"cisco-psk-passphrase-v1";
 
 pub struct Keys {
     master: [u8; 32],
@@ -46,11 +46,11 @@ impl Keys {
         let mut enc = [0u8; 32];
         let mut token = [0u8; 32];
         let mut sign = [0u8; 32];
-        hk.expand(b"easypsk/passphrase-encryption", &mut enc)
+        hk.expand(b"cisco-psk/passphrase-encryption", &mut enc)
             .expect("HKDF length");
-        hk.expand(b"easypsk/sync-auth", &mut token)
+        hk.expand(b"cisco-psk/sync-auth", &mut token)
             .expect("HKDF length");
-        hk.expand(b"easypsk/sync-signature", &mut sign)
+        hk.expand(b"cisco-psk/sync-signature", &mut sign)
             .expect("HKDF length");
         Self {
             master: *master,
@@ -62,7 +62,7 @@ impl Keys {
 
     /// Loads the master key from `<data>/master.key`.
     ///
-    /// EASYPSK_MASTER_KEY, if set, is written to that file on first start (so the
+    /// CISCO_PSK_MASTER_KEY, if set, is written to that file on first start (so the
     /// variable can then be removed from the container settings). A primary with
     /// neither generates a key. A replica without a key waits for one first (see keysetup.rs).
     pub fn load(cfg: &Config) -> Result<Self> {
@@ -75,20 +75,20 @@ impl Keys {
             None
         };
         if let Some(k) = &cfg.master_key {
-            let from_env = decode_master(k).context("EASYPSK_MASTER_KEY")?;
+            let from_env = decode_master(k).context("CISCO_PSK_MASTER_KEY")?;
             match from_file {
                 Some(f) if f != from_env => bail!(
-                    "EASYPSK_MASTER_KEY differs from {}: remove the variable (the file is used) or delete the file",
+                    "CISCO_PSK_MASTER_KEY differs from {}: remove the variable (the file is used) or delete the file",
                     path.display()
                 ),
                 Some(_) => tracing::warn!(
-                    "EASYPSK_MASTER_KEY is stored in {}; remove the variable from the container settings",
+                    "CISCO_PSK_MASTER_KEY is stored in {}; remove the variable from the container settings",
                     path.display()
                 ),
                 None => {
                     write_private(&path, &B64.encode(from_env))?;
                     tracing::warn!(
-                        "saved EASYPSK_MASTER_KEY to {}; remove the variable from the container settings",
+                        "saved CISCO_PSK_MASTER_KEY to {}; remove the variable from the container settings",
                         path.display()
                     );
                 }

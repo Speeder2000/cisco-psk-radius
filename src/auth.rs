@@ -12,7 +12,7 @@ use std::net::IpAddr;
 
 use crate::store::now;
 
-pub const SESSION_COOKIE: &str = "easypsk_session";
+pub const SESSION_COOKIE: &str = "cisco_psk_session";
 pub const SESSION_TTL_SECS: i64 = 12 * 3600;
 pub const MIN_PASSWORD_LEN: usize = 10;
 

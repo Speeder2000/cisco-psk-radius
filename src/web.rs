@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering;
 use crate::auth::{self, SESSION_COOKIE, SESSION_TTL_SECS};
 use crate::config::{Config, Role, parse_net};
 use crate::state::Shared;
-use crate::store::{PskFields, now};
+use crate::store::{DeviceFields, PskFields, now};
 use crate::sync;
 
 const UI: &str = include_str!("ui.html");
@@ -62,6 +62,12 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/ssids/{id}", put(update_ssid).delete(delete_ssid))
         .route("/api/psks", get(list_psks).post(create_psk))
         .route("/api/psks/{id}", put(update_psk).delete(delete_psk))
+        .route("/api/devices", get(list_devices).post(create_device))
+        .route(
+            "/api/devices/{id}",
+            put(update_device).delete(delete_device),
+        )
+        .route("/api/disconnect", post(disconnect_client))
         .route("/api/clients", get(list_clients).post(create_client))
         .route(
             "/api/clients/{id}",
@@ -84,6 +90,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/sync/snapshot", get(sync::serve_snapshot))
+        .route("/api/sync/report", post(sync::receive_report))
         .layer(middleware::from_fn(security_headers))
         .with_state(shared)
 }
@@ -478,6 +485,7 @@ async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
         "db_id": cands.db_id,
         "revision": cands.revision,
         "active_psks": cands.count(),
+        "devices": cands.devices.len(),
         "controllers": cands.clients.len(),
         "decrypt_errors": cands.decrypt_errors,
         "primary_url": shared.cfg.primary_url,
@@ -487,10 +495,29 @@ async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
             "auth_port": shared.cfg.auth_port,
             "acct_port": shared.cfg.acct_port,
             "require_message_authenticator": shared.cfg.require_message_authenticator,
+            "coa_port": shared.cfg.coa_port,
         },
     }))
 }
 
+/// What is known about a client, for the UI.
+fn client_json(c: &crate::state::ClientSeen) -> serde_json::Value {
+    json!({
+        "ap": c.ap,
+        "ip": c.ip,
+        "hostname": c.hostname,
+        "dhcp_vendor": c.dhcp_vendor,
+        "user_agent": c.user_agent,
+        "device_type": c.device_type,
+        "first_seen": c.first_seen,
+        "last_seen": c.last_seen,
+        "last_node": c.node,
+        "accounting": c.accounting,
+    })
+}
+
+/// Recent authentications: this node's and, on a primary, its replicas'. Each
+/// carries what is currently known about the client.
 async fn events(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
     let ev: Vec<_> = shared
         .events
@@ -500,7 +527,20 @@ async fn events(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
         .take(200)
         .cloned()
         .collect();
-    Json(json!(ev))
+    let seen = shared.seen.lock().unwrap_or_else(|e| e.into_inner());
+    let out: Vec<serde_json::Value> = ev
+        .iter()
+        .map(|e| {
+            let mut v = json!(e);
+            if let Some(c) =
+                crate::easypsk::parse_mac(e.client_mac.as_bytes()).and_then(|m| seen.get(&m))
+            {
+                v["client"] = client_json(c);
+            }
+            v
+        })
+        .collect();
+    Json(json!(out))
 }
 
 #[derive(Deserialize)]
@@ -655,6 +695,52 @@ struct SsidInput {
     name: Option<String>,
     #[serde(default)]
     description: String,
+    #[serde(default = "easypsk_str")]
+    mode: String,
+    #[serde(default)]
+    default_psk_id: Option<i64>,
+}
+
+fn easypsk_str() -> String {
+    "easypsk".into()
+}
+
+fn check_mode(mode: &str) -> AppResult<()> {
+    match mode {
+        "easypsk" | "ipsk" => Ok(()),
+        _ => Err(bad("mode must be easypsk or ipsk")),
+    }
+}
+
+/// EasyPSK tells PSKs apart by passphrase, so an EasyPSK SSID cannot have two
+/// PSKs with the same one. iPSK chooses by MAC, so it can.
+fn duplicate_passphrase(
+    shared: &Shared,
+    ssid_id: i64,
+    passphrase: &str,
+    except: Option<i64>,
+) -> AppResult<Option<String>> {
+    for other in shared
+        .store
+        .psks()?
+        .iter()
+        .filter(|r| r.ssid_id == ssid_id && Some(r.id) != except)
+    {
+        if shared.keys.open(&other.passphrase_enc).ok().as_deref() == Some(passphrase) {
+            return Ok(Some(other.label.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn ssid_mode(shared: &Shared, ssid_id: i64) -> AppResult<String> {
+    shared
+        .store
+        .ssids()?
+        .into_iter()
+        .find(|s| s.id == ssid_id)
+        .map(|s| s.mode)
+        .ok_or_else(|| bad("unknown SSID"))
 }
 
 async fn list_ssids(State(shared): State<Arc<Shared>>) -> AppResult<Json<serde_json::Value>> {
@@ -674,9 +760,10 @@ async fn create_ssid(
     }
     check_text("SSID", &name, 32)?;
     check_text("description", &inp.description, 200)?;
+    check_mode(&inp.mode)?;
     let id = shared
         .store
-        .insert_ssid(&name, &inp.description)
+        .insert_ssid(&name, &inp.description, &inp.mode)
         .map_err(|e| bad(format!("{e:#}")))?;
     shared.reload_async().await?;
     Ok(Json(json!({ "id": id })))
@@ -689,9 +776,34 @@ async fn update_ssid(
 ) -> AppResult<StatusCode> {
     writable(&shared)?;
     check_text("description", &inp.description, 200)?;
-    if !shared.store.update_ssid(id, &inp.description)? {
+    check_mode(&inp.mode)?;
+    if inp.mode == "easypsk" {
+        // Switching to EasyPSK: passphrases must be unique on the SSID.
+        let rows: Vec<_> = shared
+            .store
+            .psks()?
+            .into_iter()
+            .filter(|r| r.ssid_id == id)
+            .collect();
+        for r in &rows {
+            if let Ok(p) = shared.keys.open(&r.passphrase_enc)
+                && let Some(other) = duplicate_passphrase(&shared, id, &p, Some(r.id))?
+            {
+                return Err(bad(format!(
+                    "PSKs {:?} and {other:?} share a passphrase, which EasyPSK cannot tell apart",
+                    r.label
+                )));
+            }
+        }
+    }
+    if !shared
+        .store
+        .update_ssid(id, &inp.description, &inp.mode, inp.default_psk_id)
+        .map_err(|e| bad(format!("{e:#}")))?
+    {
         return Err(ApiError(StatusCode::NOT_FOUND, "no such SSID".into()));
     }
+    shared.reload_async().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -725,6 +837,8 @@ struct PskInput {
     enabled: bool,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    avpairs: String,
 }
 
 fn none_str() -> String {
@@ -747,6 +861,7 @@ struct PskView {
     expire_at: Option<i64>,
     enabled: bool,
     note: String,
+    avpairs: String,
     created_at: i64,
     updated_at: i64,
 }
@@ -774,6 +889,7 @@ async fn list_psks(State(shared): State<Arc<Shared>>) -> AppResult<Json<serde_js
             expire_at: r.expire_at,
             enabled: r.enabled,
             note: r.note,
+            avpairs: r.avpairs,
             created_at: r.created_at,
             updated_at: r.updated_at,
         })
@@ -816,8 +932,35 @@ fn valid_segment(t: &str, v: &str) -> AppResult<()> {
     }
 }
 
-/// Validates input and rejects a passphrase another PSK of the same SSID already uses
-/// (two identical passphrases would be indistinguishable on the air).
+/// Extra Cisco-AVPairs: one `name=value` per line. The PSK itself is set by the server.
+pub fn normalize_avpairs(v: &str) -> AppResult<String> {
+    let lines: Vec<&str> = v.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() > 16 {
+        return Err(bad("at most 16 extra AVPairs"));
+    }
+    for l in &lines {
+        let ok = l.len() <= 240
+            && l.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            && l.split_once('=').is_some_and(|(n, _)| {
+                !n.is_empty()
+                    && n.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_:".contains(&b))
+            });
+        if !ok {
+            return Err(bad(format!(
+                "AVPair {l:?}: expected name=value (printable ASCII, at most 240 characters)"
+            )));
+        }
+        let name = l.split_once('=').expect("checked").0.to_ascii_lowercase();
+        if name == "psk" || name == "psk-mode" {
+            return Err(bad("psk and psk-mode are set from the passphrase"));
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Validates input. On an EasyPSK SSID, rejects a passphrase another PSK there
+/// already uses (two identical passphrases would be indistinguishable on the air).
 fn psk_fields(shared: &Shared, inp: PskInput, editing: Option<i64>) -> AppResult<PskFields> {
     let label = inp.label.trim().to_string();
     if label.is_empty() {
@@ -826,9 +969,8 @@ fn psk_fields(shared: &Shared, inp: PskInput, editing: Option<i64>) -> AppResult
     check_text("label", &label, 64)?;
     check_text("note", &inp.note, 500)?;
     valid_segment(&inp.seg_type, inp.seg_value.trim())?;
-    if !shared.store.ssids()?.iter().any(|s| s.id == inp.ssid_id) {
-        return Err(bad("unknown SSID"));
-    }
+    let avpairs = normalize_avpairs(&inp.avpairs)?;
+    let unique = ssid_mode(shared, inp.ssid_id)? == "easypsk";
     let valid_from = inp.valid_from.unwrap_or_else(now);
     if let Some(e) = inp.expire_at
         && e <= valid_from
@@ -844,18 +986,10 @@ fn psk_fields(shared: &Shared, inp: PskInput, editing: Option<i64>) -> AppResult
         if !valid_passphrase(p) {
             return Err(bad("passphrase must be 8 to 63 printable ASCII characters"));
         }
-        for other in shared
-            .store
-            .psks()?
-            .iter()
-            .filter(|r| r.ssid_id == inp.ssid_id && Some(r.id) != editing)
-        {
-            if shared.keys.open(&other.passphrase_enc).ok().as_deref() == Some(p.as_str()) {
-                return Err(bad(format!(
-                    "PSK {:?} on this SSID already uses that passphrase",
-                    other.label
-                )));
-            }
+        if unique && let Some(other) = duplicate_passphrase(shared, inp.ssid_id, p, editing)? {
+            return Err(bad(format!(
+                "PSK {other:?} on this EasyPSK SSID already uses that passphrase"
+            )));
         }
     } else if let Some(id) = editing {
         // Moving a PSK to another SSID must not create a duplicate there either.
@@ -863,20 +997,12 @@ fn psk_fields(shared: &Shared, inp: PskInput, editing: Option<i64>) -> AppResult
             .store
             .psk(id)?
             .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such PSK".into()))?;
-        if current.ssid_id != inp.ssid_id {
+        if current.ssid_id != inp.ssid_id && unique {
             let mine = shared.keys.open(&current.passphrase_enc)?;
-            for other in shared
-                .store
-                .psks()?
-                .iter()
-                .filter(|r| r.ssid_id == inp.ssid_id && r.id != id)
-            {
-                if shared.keys.open(&other.passphrase_enc).ok().as_deref() == Some(mine.as_str()) {
-                    return Err(bad(format!(
-                        "PSK {:?} on that SSID already uses this passphrase",
-                        other.label
-                    )));
-                }
+            if let Some(other) = duplicate_passphrase(shared, inp.ssid_id, &mine, Some(id))? {
+                return Err(bad(format!(
+                    "PSK {other:?} on that EasyPSK SSID already uses this passphrase"
+                )));
             }
         }
     }
@@ -891,6 +1017,7 @@ fn psk_fields(shared: &Shared, inp: PskInput, editing: Option<i64>) -> AppResult
         expire_at: inp.expire_at,
         enabled: inp.enabled,
         note: inp.note,
+        avpairs,
     })
 }
 
@@ -932,6 +1059,187 @@ async fn delete_psk(
     shared.reload_async().await?;
     tracing::info!(id, "PSK deleted");
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- iPSK devices ----
+
+#[derive(Deserialize)]
+struct DeviceInput {
+    mac: String,
+    /// `None`: the SSID's default PSK.
+    psk_id: Option<i64>,
+    #[serde(default)]
+    name: String,
+    #[serde(default = "yes")]
+    enabled: bool,
+    #[serde(default)]
+    note: String,
+    /// Disconnect the client after saving so it reconnects with its new PSK/VLAN.
+    #[serde(default)]
+    reconnect: bool,
+}
+
+#[derive(Serialize)]
+struct DeviceView {
+    id: i64,
+    mac: String,
+    psk_id: Option<i64>,
+    psk: Option<String>,
+    name: String,
+    enabled: bool,
+    note: String,
+    last_seen: Option<i64>,
+    vendor: Option<String>,
+    random_mac: bool,
+    client: Option<serde_json::Value>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+async fn list_devices(State(shared): State<Arc<Shared>>) -> AppResult<Json<serde_json::Value>> {
+    let labels: std::collections::HashMap<i64, String> = shared
+        .store
+        .psks()?
+        .into_iter()
+        .map(|p| (p.id, p.label))
+        .collect();
+    let devices = shared.store.devices()?;
+    let seen = shared.seen.lock().unwrap_or_else(|e| e.into_inner());
+    let rows: Vec<DeviceView> = devices
+        .into_iter()
+        .map(|d| {
+            let mac = crate::easypsk::parse_mac(d.mac.as_bytes());
+            let c = mac.and_then(|m| seen.get(&m));
+            DeviceView {
+                id: d.id,
+                last_seen: c.map(|c| c.last_seen),
+                vendor: mac.and_then(|m| crate::oui::vendor(&m)),
+                random_mac: mac.is_some_and(|m| crate::oui::is_random(&m)),
+                client: c.map(client_json),
+                psk: d.psk_id.and_then(|p| labels.get(&p).cloned()),
+                psk_id: d.psk_id,
+                mac: d.mac,
+                name: d.name,
+                enabled: d.enabled,
+                note: d.note,
+                created_at: d.created_at,
+                updated_at: d.updated_at,
+            }
+        })
+        .collect();
+    Ok(Json(json!(rows)))
+}
+
+fn parse_device_mac(v: &str) -> AppResult<crate::wpa::MacAddr> {
+    let v = v.trim();
+    if v.len() > 17 {
+        return Err(bad(
+            "MAC address: 12 hex digits, optionally separated by : - or .",
+        ));
+    }
+    crate::easypsk::parse_mac(v.as_bytes())
+        .ok_or_else(|| bad("MAC address: 12 hex digits, optionally separated by : - or ."))
+}
+
+fn device_fields(shared: &Shared, inp: &DeviceInput) -> AppResult<DeviceFields> {
+    let mac = parse_device_mac(&inp.mac)?;
+    check_text("name", inp.name.trim(), 64)?;
+    check_text("note", &inp.note, 500)?;
+    if let Some(p) = inp.psk_id {
+        let row = shared.store.psk(p)?.ok_or_else(|| bad("unknown PSK"))?;
+        if ssid_mode(shared, row.ssid_id)? != "ipsk" {
+            return Err(bad("devices can only be given a PSK of an iPSK SSID"));
+        }
+    }
+    Ok(DeviceFields {
+        mac: crate::easypsk::format_mac(&mac),
+        psk_id: inp.psk_id,
+        name: inp.name.trim().to_string(),
+        enabled: inp.enabled,
+        note: inp.note.clone(),
+    })
+}
+
+async fn reconnect_if(shared: &Shared, want: bool, mac: &str) -> Option<serde_json::Value> {
+    if !want {
+        return None;
+    }
+    let mac = crate::easypsk::parse_mac(mac.as_bytes())?;
+    Some(match crate::coa::disconnect(shared, &mac).await {
+        Ok(r) => json!(r),
+        Err(e) => json!([{ "controller": "", "ok": false, "detail": format!("{e:#}") }]),
+    })
+}
+
+async fn create_device(
+    State(shared): State<Arc<Shared>>,
+    Json(inp): Json<DeviceInput>,
+) -> AppResult<Json<serde_json::Value>> {
+    writable(&shared)?;
+    let f = device_fields(&shared, &inp)?;
+    let id = shared
+        .store
+        .insert_device(&f)
+        .map_err(|e| bad(format!("{e:#}")))?;
+    shared.reload_async().await?;
+    tracing::info!(id, mac = %f.mac, "device added");
+    let disconnect = reconnect_if(&shared, inp.reconnect, &f.mac).await;
+    Ok(Json(json!({ "id": id, "disconnect": disconnect })))
+}
+
+async fn update_device(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<i64>,
+    Json(inp): Json<DeviceInput>,
+) -> AppResult<Json<serde_json::Value>> {
+    writable(&shared)?;
+    let f = device_fields(&shared, &inp)?;
+    let old = shared.store.device(id)?;
+    if !shared
+        .store
+        .update_device(id, &f)
+        .map_err(|e| bad(format!("{e:#}")))?
+    {
+        return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into()));
+    }
+    shared.reload_async().await?;
+    tracing::info!(id, mac = %f.mac, "device updated");
+    let disconnect = reconnect_if(&shared, inp.reconnect, &f.mac).await;
+    // A changed MAC: the old address must not keep its session either.
+    if let Some(old) = old.filter(|o| o.mac != f.mac) {
+        let _ = reconnect_if(&shared, inp.reconnect, &old.mac).await;
+    }
+    Ok(Json(json!({ "disconnect": disconnect })))
+}
+
+async fn delete_device(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<i64>,
+) -> AppResult<StatusCode> {
+    writable(&shared)?;
+    if !shared.store.delete_device(id)? {
+        return Err(ApiError(StatusCode::NOT_FOUND, "no such device".into()));
+    }
+    shared.reload_async().await?;
+    tracing::info!(id, "device deleted");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct DisconnectInput {
+    mac: String,
+}
+
+/// Asks the controller to drop a client so it reconnects (CoA Disconnect-Request).
+async fn disconnect_client(
+    State(shared): State<Arc<Shared>>,
+    Json(inp): Json<DisconnectInput>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mac = parse_device_mac(&inp.mac)?;
+    let r = crate::coa::disconnect(&shared, &mac)
+        .await
+        .map_err(|e| bad(format!("{e:#}")))?;
+    Ok(Json(json!(r)))
 }
 
 // ---- serving ----
@@ -1020,11 +1328,26 @@ mod tests {
     }
 
     #[test]
+    fn avpair_rules() {
+        assert_eq!(
+            normalize_avpairs(" private-group-id=iot-local \n\n url-redirect-acl=X\n").ok(),
+            Some("private-group-id=iot-local\nurl-redirect-acl=X".into())
+        );
+        assert_eq!(normalize_avpairs("").ok(), Some(String::new()));
+        assert!(normalize_avpairs("psk=override").is_err());
+        assert!(normalize_avpairs("PSK-Mode=hex").is_err());
+        assert!(normalize_avpairs("no-equals").is_err());
+        assert!(normalize_avpairs("=x").is_err());
+        assert!(normalize_avpairs("bad name=x").is_err());
+        assert!(normalize_avpairs("n=café").is_err());
+    }
+
+    #[test]
     fn cookie_parsing() {
         let mut h = HeaderMap::new();
         h.insert(
             header::COOKIE,
-            HeaderValue::from_static("a=1; easypsk_session=abc123; b=2"),
+            HeaderValue::from_static("a=1; cisco_psk_session=abc123; b=2"),
         );
         assert_eq!(session_token(&h).as_deref(), Some("abc123"));
         assert_eq!(session_token(&HeaderMap::new()), None);

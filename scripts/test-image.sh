@@ -12,12 +12,17 @@
 #   5. the primary stops; the replica keeps answering, also after a restart
 #   6. the replica is promoted to primary and accepts writes
 #   7. a second replica gets its key by copying master.key (plan b)
+#   iPSK: an iPSK SSID with a default PSK and listed devices (shared passphrase,
+#   per-device VLAN and AVPairs, blocking), CoA disconnect against a fake WLC,
+#   attribute logging without secrets, client details from accounting (hostname,
+#   vendor, first/last seen kept across a restart), device sync to the replica,
+#   and the replica's authentications reported to the primary
 #
-# Usage: scripts/test-image.sh [image]   (default easypsk-radius:dev)
+# Usage: scripts/test-image.sh [image]   (default cisco-psk-radius:dev)
 set -Eeuo pipefail
 
-image="${1:-easypsk-radius:dev}"
-id="easypsk-test-$$"
+image="${1:-cisco-psk-radius:dev}"
+id="cpsk-test-$$"
 net="$id-net"
 subnet="172.31.253.0/24"
 primary_ip="172.31.253.10"
@@ -25,7 +30,9 @@ replica_ip="172.31.253.11"
 secret="test-radius-secret"
 admin="test-admin-password"
 replica2_ip="172.31.253.12"
+wlc_ip="172.31.253.20"
 work="$(mktemp -d)"
+here="$(cd "$(dirname "$0")" && pwd)"
 
 cleanup() {
     status=$?
@@ -33,7 +40,7 @@ cleanup() {
         echo "---- primary log"; docker logs "$id-primary" 2>&1 | tail -40 || true
         echo "---- replica log"; docker logs "$id-replica" 2>&1 | tail -40 || true
     fi
-    docker rm -f "$id-primary" "$id-replica" "$id-replica2" >/dev/null 2>&1 || true
+    docker rm -f "$id-primary" "$id-replica" "$id-replica2" "$id-wlc" >/dev/null 2>&1 || true
     docker network rm "$net" >/dev/null 2>&1 || true
     docker run --rm -v "$work:/w" --entrypoint /bin/rm "$image" -rf /w/primary /w/replica /w/replica2 >/dev/null 2>&1 || true
     rm -rf "$work"
@@ -46,7 +53,7 @@ fail() { printf '  \033[31mFAIL\033[0m %s\n' "$*"; exit 1; }
 
 common=(
     --network "$net"
-    -e EASYPSK_SYNC_INTERVAL=2
+    -e CISCO_PSK_SYNC_INTERVAL=2
 )
 
 # Runs a command in a throwaway container on the test network.
@@ -69,13 +76,33 @@ anon() { # anon NODE_IP METHOD PATH [JSON]   (no credentials)
 json() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$work/body" "$1"; }
 
 simulate() { # simulate NODE_IP SSID PASSPHRASE -> prints the server's answer
-    on_net /usr/local/bin/easypsk simulate --server "$1" --secret "$secret" --ssid "$2" --passphrase "$3" || true
+    on_net /usr/local/bin/cisco-psk-radius simulate --server "$1" --secret "$secret" --ssid "$2" --passphrase "$3" || true
+}
+
+simulate_mac() { # simulate_mac NODE_IP SSID MAC [NETWORK]   (NETWORK: e.g. container:NAME)
+    docker run --rm --network "${4:-$net}" --entrypoint /usr/local/bin/cisco-psk-radius "$image" \
+        simulate --server "$1" --secret "$secret" --ssid "$2" --mac "$3" || true
+}
+
+simulate_acct() { # simulate_acct NODE_IP SSID MAC HOSTNAME IP   (auth, then accounting with DHCP details)
+    docker run --rm --network "$net" --entrypoint /usr/local/bin/cisco-psk-radius "$image" \
+        simulate --server "$1" --secret "$secret" --ssid "$2" --mac "$3" --hostname "$4" --ip "$5" || true
+}
+
+# Prints the field of the newest event for a MAC: event_field NODE_IP MAC PYTHON_EXPR(e)
+event_field() {
+    api "$1" GET /api/events >/dev/null
+    python3 -c 'import json,sys
+ev=[e for e in json.load(open(sys.argv[1])) if e["client_mac"]==sys.argv[2]]
+e=ev[0] if ev else {}
+c=e.get("client",{})
+print(eval(sys.argv[3]))' "$work/body" "$2" "$3"
 }
 
 wait_healthy() {
     for _ in $(seq 1 40); do
         [ "$(docker inspect -f '{{.State.Health.Status}}' "$1" 2>/dev/null)" = healthy ] && return 0
-        docker exec "$1" /usr/local/bin/easypsk healthcheck >/dev/null 2>&1 && return 0
+        docker exec "$1" /usr/local/bin/cisco-psk-radius healthcheck >/dev/null 2>&1 && return 0
         sleep 1
     done
     fail "$1 did not become healthy"
@@ -85,11 +112,12 @@ echo "== start primary"
 docker network create --subnet "$subnet" "$net" >/dev/null
 mkdir -p "$work/primary" "$work/replica" "$work/replica2"
 docker run -d --name "$id-primary" --ip "$primary_ip" "${common[@]}" \
-    -e EASYPSK_ROLE=primary -e EASYPSK_NODE_NAME=unraid -v "$work/primary:/data" "$image" >/dev/null
+    -e CISCO_PSK_ROLE=primary -e CISCO_PSK_NODE_NAME=unraid -e CISCO_PSK_LOG_ATTRIBUTES=true \
+    -v "$work/primary:/data" "$image" >/dev/null
 wait_healthy "$id-primary"
 pass "primary healthy"
 [ -s "$work/primary/master.key" ] || docker exec "$id-primary" test -s /data/master.key || fail "no master key generated"
-[ -s "$work/primary/easypsk.db" ] || docker exec "$id-primary" test -s /data/easypsk.db || fail "database not in /data"
+[ -s "$work/primary/cisco-psk.db" ] || docker exec "$id-primary" test -s /data/cisco-psk.db || fail "database not in /data"
 pass "database and master key are in the mapped /data folder"
 
 echo "== first-time setup on the primary"
@@ -130,17 +158,75 @@ out="$(simulate "$primary_ip" OtherSSID tenant-a-passphrase)"
 grep -q '^Access-Reject' <<<"$out" || fail "PSK accepted on a different SSID: $out"
 pass "accepts the right PSK with its segment; rejects wrong passphrase and wrong SSID"
 
+echo "== iPSK on the primary"
+[ "$(api "$primary_ip" POST /api/ssids '{"name":"IoT","mode":"ipsk"}')" = 200 ] || fail "create iPSK SSID: $(cat "$work/body")"
+iot_id="$(json id)"
+[ "$(api "$primary_ip" POST /api/psks "{\"ssid_id\":$iot_id,\"label\":\"iot-cloud\",\"passphrase\":\"iot-shared-passphrase\",\"seg_type\":\"vlan\",\"seg_value\":\"112\"}")" = 200 ] || fail "create iot-cloud: $(cat "$work/body")"
+cloud_id="$(json id)"
+[ "$(api "$primary_ip" POST /api/psks "{\"ssid_id\":$iot_id,\"label\":\"iot-local\",\"passphrase\":\"iot-shared-passphrase\",\"seg_type\":\"vlan\",\"seg_value\":\"111\",\"avpairs\":\"private-group-id=iot-local\"}")" = 200 ] || fail "same passphrase refused on iPSK: $(cat "$work/body")"
+local_id="$(json id)"
+pass "iPSK SSID with two PSKs sharing a passphrase"
+out="$(simulate_mac "$primary_ip" IoT 02:00:00:00:00:99)"
+grep -q '^Access-Reject' <<<"$out" || fail "unlisted client accepted without a default: $out"
+[ "$(api "$primary_ip" PUT "/api/ssids/$iot_id" "{\"mode\":\"ipsk\",\"default_psk_id\":$cloud_id}")" = 204 ] || fail "set default: $(cat "$work/body")"
+out="$(simulate_mac "$primary_ip" IoT 02:00:00:00:00:99)"; echo "$out" | sed 's/^/     /'
+grep -q '^Access-Accept' <<<"$out" && grep -q 'Tunnel-Private-Group-Id 112' <<<"$out" && grep -q 'psk=<21 characters>' <<<"$out" || fail "unlisted client not on the default PSK: $out"
+pass "unlisted clients: rejected without a default, default PSK (VLAN 112) with one"
+[ "$(api "$primary_ip" POST /api/devices "{\"mac\":\"24-6F-28-00-00-01\",\"name\":\"plug\",\"psk_id\":$local_id}")" = 200 ] || fail "add device: $(cat "$work/body")"
+[ "$(api "$primary_ip" POST /api/devices '{"mac":"24:6f:28:00:00:01"}')" = 400 ] || fail "duplicate device accepted"
+[ "$(api "$primary_ip" POST /api/devices "{\"mac\":\"24:6f:28:00:00:02\",\"name\":\"bad\",\"enabled\":false}")" = 200 ] || fail "add blocked device"
+[ "$(api "$primary_ip" POST /api/devices "{\"mac\":\"24:6f:28:00:00:03\",\"psk_id\":$(api "$primary_ip" GET /api/psks >/dev/null; python3 -c 'import json,sys; print(next(p["id"] for p in json.load(open(sys.argv[1])) if p["label"]=="tenant-a"))' "$work/body")}")" = 400 ] || fail "device given an EasyPSK PSK"
+out="$(simulate_mac "$primary_ip" IoT 24:6f:28:00:00:01)"; echo "$out" | sed 's/^/     /'
+grep -q 'Tunnel-Private-Group-Id 111' <<<"$out" && grep -q 'private-group-id=iot-local' <<<"$out" || fail "listed device not on iot-local: $out"
+grep -q '^Access-Reject' <<<"$(simulate_mac "$primary_ip" IoT 24:6f:28:00:00:02)" || fail "blocked device accepted"
+pass "listed device gets its PSK, VLAN 111 and AVPair; blocked device rejected"
+[ "$(api "$primary_ip" PUT "/api/ssids/$iot_id" '{"mode":"easypsk"}')" = 400 ] || fail "switched to EasyPSK with a shared passphrase"
+pass "cannot switch to EasyPSK while PSKs share a passphrase"
+log="$(docker logs "$id-primary" 2>&1)"
+grep -q 'Calling-Station-Id = "24-6f-28-00-00-01"' <<<"$log" || fail "attributes not logged"
+grep -q 'psk=<hidden, 21 characters>' <<<"$log" || fail "reply attributes not logged"
+grep -qF -e iot-shared-passphrase -e "$secret" <<<"$log" && fail "a secret appears in the attribute log"
+pass "CISCO_PSK_LOG_ATTRIBUTES logs requests and replies without passphrases or secrets"
+
+echo "== client details"
+out="$(simulate_acct "$primary_ip" IoT 24:6f:28:00:00:01 shellyplug-s-1A2B3C 10.10.11.23)"
+grep -q '^Accounting-Response' <<<"$out" || fail "no accounting response: $out"
+[ "$(event_field "$primary_ip" 24:6f:28:00:00:01 'c.get("hostname")')" = shellyplug-s-1A2B3C ] || fail "hostname from accounting not shown: $(cat "$work/body" | head -c 600)"
+[ "$(event_field "$primary_ip" 24:6f:28:00:00:01 'c.get("ip")')" = 10.10.11.23 ] || fail "IP from accounting not shown"
+[ "$(event_field "$primary_ip" 24:6f:28:00:00:01 'e.get("vendor")')" = Espressif ] || fail "vendor not shown (MAC vendor list missing from the image?)"
+[ "$(event_field "$primary_ip" 02:00:00:00:00:99 'e.get("random_mac")')" = True ] || fail "random MAC not flagged"
+[ "$(event_field "$primary_ip" 24:6f:28:00:00:01 '"Calling-Station-Id" in "\n".join(e.get("attrs",[]))')" = True ] || fail "request attributes not kept"
+first="$(event_field "$primary_ip" 24:6f:28:00:00:01 'c.get("first_seen")')"
+[ "${first:-0}" -gt 0 ] || fail "no first seen"
+pass "events show vendor, random-MAC flag, hostname, IP, first seen and the request attributes"
+docker restart "$id-primary" >/dev/null
+wait_healthy "$id-primary"
+api "$primary_ip" GET /api/devices >/dev/null
+python3 -c 'import json,sys; d=[x for x in json.load(open(sys.argv[1])) if x["mac"]=="24:6f:28:00:00:01"][0]; c=d["client"]; assert c["first_seen"]==int(sys.argv[2]) and c["hostname"]=="shellyplug-s-1A2B3C", c' "$work/body" "$first" \
+    || fail "client details lost on restart: $(cat "$work/body")"
+pass "first seen and hostname survive a restart"
+
+echo "== CoA disconnect against a fake WLC"
+docker run -d --name "$id-wlc" --network "$net" --ip "$wlc_ip" -v "$here:/s:ro" python:3-alpine \
+    python3 /s/fake-wlc-coa.py "$secret" >/dev/null
+for _ in $(seq 1 30); do docker logs "$id-wlc" 2>&1 | grep -q listening && break; sleep 1; done
+grep -q '^Access-Accept' <<<"$(simulate_mac "$primary_ip" IoT 24:6f:28:00:00:05 "container:$id-wlc")" || fail "client via fake WLC"
+[ "$(api "$primary_ip" POST /api/devices "{\"mac\":\"24:6f:28:00:00:05\",\"psk_id\":$local_id,\"reconnect\":true}")" = 200 ] || fail "add device with reconnect: $(cat "$work/body")"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["disconnect"]; assert d and d[0]["ok"], d' "$work/body" || fail "disconnect not acknowledged: $(cat "$work/body")"
+docker logs "$id-wlc" 2>&1 | grep -q 'DISCONNECT valid 24-6f-28-00-00-05' || fail "fake WLC did not get a valid request: $(docker logs "$id-wlc" 2>&1)"
+pass "adding a device sends a signed Disconnect-Request to the controller it used, which ACKs"
+
 echo "== start replica without a key"
 docker run -d --name "$id-replica" --ip "$replica_ip" "${common[@]}" \
-    -e EASYPSK_ROLE=replica -e EASYPSK_NODE_NAME=proxmox \
-    -e EASYPSK_PRIMARY_URL="https://$primary_ip:8443" -v "$work/replica:/data" "$image" >/dev/null
+    -e CISCO_PSK_ROLE=replica -e CISCO_PSK_NODE_NAME=proxmox \
+    -e CISCO_PSK_PRIMARY_URL="https://$primary_ip:8443" -v "$work/replica:/data" "$image" >/dev/null
 for _ in $(seq 1 30); do
     [ "$(anon "$replica_ip" GET /healthz)" = 503 ] && break
     sleep 1
 done
 grep -q 'waiting for master key' "$work/body" || fail "replica is not waiting for a key: $(cat "$work/body")"
 pass "replica waits for a master key"
-[ "$(anon "$replica_ip" POST /api/master-key '{"key":"'"$(on_net /usr/local/bin/easypsk gen-key)"'"}')" = 403 ] || fail "replica accepted a wrong key: $(cat "$work/body")"
+[ "$(anon "$replica_ip" POST /api/master-key '{"key":"'"$(on_net /usr/local/bin/cisco-psk-radius gen-key)"'"}')" = 403 ] || fail "replica accepted a wrong key: $(cat "$work/body")"
 pass "replica refuses a key the primary does not accept"
 [ "$(api "$primary_ip" POST /api/master-key/reveal '{"password":"wrong-password"}')" = 403 ] || fail "key revealed with a wrong password"
 [ "$(api "$primary_ip" POST /api/master-key/reveal '{"password":"'"$admin"'"}')" = 200 ] || fail "reveal key: $(cat "$work/body")"
@@ -166,6 +252,22 @@ pass "admin account and controllers synced to the replica"
 api "$primary_ip" GET /api/status >/dev/null
 grep -q '"node":"proxmox"' "$work/body" || fail "primary does not list the replica"
 pass "primary reports the replica"
+out="$(simulate_mac "$replica_ip" IoT 24:6f:28:00:00:01)"
+grep -q 'Tunnel-Private-Group-Id 111' <<<"$out" || fail "replica does not know the iPSK device: $out"
+grep -q '^Access-Reject' <<<"$(simulate_mac "$replica_ip" IoT 24:6f:28:00:00:02)" || fail "replica accepts the blocked device"
+pass "iPSK devices and defaults synced to the replica"
+simulate_acct "$replica_ip" IoT 24:6f:28:00:00:09 esp-replica-client 10.10.12.9 >/dev/null
+for _ in $(seq 1 20); do
+    [ "$(event_field "$primary_ip" 24:6f:28:00:00:09 'e.get("node")')" = proxmox ] && break
+    sleep 1
+done
+[ "$(event_field "$primary_ip" 24:6f:28:00:00:09 'e.get("node")')" = proxmox ] || fail "replica's authentication not shown on the primary"
+for _ in $(seq 1 20); do
+    [ "$(event_field "$primary_ip" 24:6f:28:00:00:09 'c.get("hostname")')" = esp-replica-client ] && break
+    sleep 1
+done
+[ "$(event_field "$primary_ip" 24:6f:28:00:00:09 'c.get("hostname")')" = esp-replica-client ] || fail "replica's client details not on the primary"
+pass "authentications and client details seen by the replica appear on the primary"
 
 echo "== revocation reaches the replica"
 api "$primary_ip" GET /api/psks >/dev/null
@@ -191,7 +293,7 @@ pass "replica keeps serving while the primary is down, including after a restart
 echo "== promote the replica"
 docker rm -f "$id-replica" >/dev/null
 docker run -d --name "$id-replica" --ip "$replica_ip" "${common[@]}" \
-    -e EASYPSK_ROLE=primary -e EASYPSK_NODE_NAME=proxmox \
+    -e CISCO_PSK_ROLE=primary -e CISCO_PSK_NODE_NAME=proxmox \
     -v "$work/replica:/data" "$image" >/dev/null
 wait_healthy "$id-replica"
 [ "$(api "$replica_ip" POST /api/psks "{\"ssid_id\":$ssid_id,\"label\":\"tenant-c\",\"passphrase\":\"tenant-c-passphrase\"}")" = 200 ] || fail "promoted node refused a write: $(cat "$work/body")"
@@ -201,8 +303,8 @@ pass "promoted replica accepts writes and keeps existing PSKs"
 
 echo "== plan b: copy master.key into a new replica"
 docker run -d --name "$id-replica2" --ip "$replica2_ip" "${common[@]}" \
-    -e EASYPSK_ROLE=replica -e EASYPSK_NODE_NAME=replica2 \
-    -e EASYPSK_PRIMARY_URL="https://$replica_ip:8443" -v "$work/replica2:/data" "$image" >/dev/null
+    -e CISCO_PSK_ROLE=replica -e CISCO_PSK_NODE_NAME=replica2 \
+    -e CISCO_PSK_PRIMARY_URL="https://$replica_ip:8443" -v "$work/replica2:/data" "$image" >/dev/null
 sleep 3
 docker exec -i -u 99:100 "$id-replica2" sh -c 'umask 077; cat > /data/master.key' <<<"$key"
 wait_healthy "$id-replica2"

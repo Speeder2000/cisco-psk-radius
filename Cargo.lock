@@ -326,6 +326,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "cisco-psk-radius"
+version = "0.3.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "argon2",
+ "axum",
+ "axum-server",
+ "base64",
+ "hex",
+ "hkdf",
+ "hmac",
+ "ipnet",
+ "md-5",
+ "pbkdf2",
+ "rand",
+ "rayon",
+ "rcgen",
+ "reqwest",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -495,39 +528,6 @@ name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
-
-[[package]]
-name = "easypsk-radius"
-version = "0.2.0"
-dependencies = [
- "aes-gcm",
- "anyhow",
- "argon2",
- "axum",
- "axum-server",
- "base64",
- "hex",
- "hkdf",
- "hmac",
- "ipnet",
- "md-5",
- "pbkdf2",
- "rand",
- "rayon",
- "rcgen",
- "reqwest",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "subtle",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "either"

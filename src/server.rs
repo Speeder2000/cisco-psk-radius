@@ -61,9 +61,42 @@ impl Dedup {
     }
 }
 
+fn code_name(c: u8) -> String {
+    match c {
+        1 => "Access-Request".into(),
+        2 => "Access-Accept".into(),
+        3 => "Access-Reject".into(),
+        4 => "Accounting-Request".into(),
+        5 => "Accounting-Response".into(),
+        12 => "Status-Server".into(),
+        c => format!("code {c}"),
+    }
+}
+
+/// CISCO_PSK_LOG_ATTRIBUTES: logs a packet's attributes (secrets masked).
+fn log_packet(shared: &Shared, dir: &str, peer: SocketAddr, raw: &[u8]) {
+    if !shared.cfg.log_attributes {
+        return;
+    }
+    match Packet::parse(raw) {
+        Ok(p) => tracing::info!(
+            "{dir} {peer}: {} id={} ({} attributes)\n    {}",
+            code_name(p.code),
+            p.id,
+            p.attrs.len(),
+            radius::describe(&p.attrs).join("\n    ")
+        ),
+        Err(e) => tracing::info!(
+            "{dir} {peer}: unparseable packet ({e}), {} bytes",
+            raw.len()
+        ),
+    }
+}
+
 /// Shared-secret lookup and packet authentication common to both ports.
 /// Returns `None` (drop silently, as RFC 2865 requires) for anything not trustworthy.
 fn admit(shared: &Shared, buf: &[u8], src: SocketAddr) -> Option<(Packet, Vec<u8>)> {
+    log_packet(shared, "received from", src, buf);
     let Some(secret) = shared.client_secret(src.ip()) else {
         tracing::warn!(%src, "dropping RADIUS packet from an address that is not a configured controller (add it in the web UI)");
         return None;
@@ -84,7 +117,7 @@ fn admit(shared: &Shared, buf: &[u8], src: SocketAddr) -> Option<(Packet, Vec<u8
         None if pkt.code == STATUS_SERVER
             || (pkt.code == ACCESS_REQUEST && shared.cfg.require_message_authenticator) =>
         {
-            tracing::warn!(%src, "dropping packet without Message-Authenticator (set EASYPSK_REQUIRE_MESSAGE_AUTHENTICATOR=false only for old controllers)");
+            tracing::warn!(%src, "dropping packet without Message-Authenticator (set CISCO_PSK_REQUIRE_MESSAGE_AUTHENTICATOR=false only for old controllers)");
             return None;
         }
         None => {}
@@ -154,12 +187,12 @@ pub async fn run_auth(shared: Arc<Shared>, sock: Arc<UdpSocket>) -> Result<()> {
                 tokio::spawn(async move {
                     let _permit = permit;
                     let resp =
-                        easypsk::handle(&shared, pkt, &secret, src.ip().to_canonical().to_string())
-                            .await;
+                        easypsk::handle(&shared, pkt, &secret, src.ip().to_canonical()).await;
                     dedup
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .finish(key, resp.clone());
+                    log_packet(&shared, "sending to", src, &resp);
                     if let Err(e) = sock.send_to(&resp, src).await {
                         tracing::warn!(%src, "sending RADIUS response: {e}");
                     }
@@ -193,6 +226,7 @@ pub async fn run_acct(shared: Arc<Shared>, sock: Arc<UdpSocket>) -> Result<()> {
             tracing::warn!(%src, "dropping Accounting-Request with a bad authenticator (wrong shared secret?)");
             continue;
         }
+        crate::clientinfo::accounting(&shared, &pkt, &secret);
         let status = pkt
             .attr(radius::ATTR_ACCT_STATUS_TYPE)
             .and_then(|v| v.try_into().ok())

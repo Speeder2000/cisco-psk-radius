@@ -258,6 +258,143 @@ impl Reply {
     }
 }
 
+fn attr_name(t: u8) -> Option<&'static str> {
+    Some(match t {
+        1 => "User-Name",
+        2 => "User-Password",
+        4 => "NAS-IP-Address",
+        5 => "NAS-Port",
+        6 => "Service-Type",
+        8 => "Framed-IP-Address",
+        12 => "Framed-MTU",
+        18 => "Reply-Message",
+        25 => "Class",
+        27 => "Session-Timeout",
+        30 => "Called-Station-Id",
+        31 => "Calling-Station-Id",
+        32 => "NAS-Identifier",
+        40 => "Acct-Status-Type",
+        41 => "Acct-Delay-Time",
+        42 => "Acct-Input-Octets",
+        43 => "Acct-Output-Octets",
+        44 => "Acct-Session-Id",
+        45 => "Acct-Authentic",
+        46 => "Acct-Session-Time",
+        47 => "Acct-Input-Packets",
+        48 => "Acct-Output-Packets",
+        49 => "Acct-Terminate-Cause",
+        55 => "Event-Timestamp",
+        61 => "NAS-Port-Type",
+        64 => "Tunnel-Type",
+        65 => "Tunnel-Medium-Type",
+        79 => "EAP-Message",
+        80 => "Message-Authenticator",
+        81 => "Tunnel-Private-Group-Id",
+        87 => "NAS-Port-Id",
+        95 => "NAS-IPv6-Address",
+        101 => "Error-Cause",
+        _ => return None,
+    })
+}
+
+fn show_value(v: &[u8]) -> String {
+    if !v.is_empty() && v.iter().all(|b| (0x20..=0x7e).contains(b)) {
+        format!("{:?}", String::from_utf8_lossy(v))
+    } else if v.len() == 4 {
+        format!(
+            "{} (0x{})",
+            u32::from_be_bytes(v.try_into().expect("len 4")),
+            hex::encode(v)
+        )
+    } else if v.len() > 64 {
+        format!("0x{}… ({} bytes)", hex::encode(&v[..64]), v.len())
+    } else {
+        format!("0x{}", hex::encode(v))
+    }
+}
+
+/// Human-readable attribute list for debug logging. Secrets are masked:
+/// User-Password, Message-Authenticator and any `psk=` AVPair.
+pub fn describe(attrs: &[(u8, Vec<u8>)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (t, v) in attrs {
+        match *t {
+            ATTR_USER_PASSWORD => out.push(format!("User-Password = <hidden, {} bytes>", v.len())),
+            ATTR_MESSAGE_AUTHENTICATOR => out.push("Message-Authenticator = <present>".into()),
+            4 | 8 if v.len() == 4 => out.push(format!(
+                "{} = {}.{}.{}.{}",
+                attr_name(*t).expect("named"),
+                v[0],
+                v[1],
+                v[2],
+                v[3]
+            )),
+            ATTR_VENDOR_SPECIFIC if v.len() >= 4 => {
+                let vendor = u32::from_be_bytes(v[..4].try_into().expect("len 4"));
+                let mut off = 4;
+                while off + 2 <= v.len() {
+                    let (vt, vl) = (v[off], v[off + 1] as usize);
+                    if vl < 2 || off + vl > v.len() {
+                        out.push(format!(
+                            "Vendor-{vendor} = malformed {}",
+                            show_value(&v[off..])
+                        ));
+                        break;
+                    }
+                    let val = &v[off + 2..off + vl];
+                    out.push(if vendor == VENDOR_CISCO && vt == CISCO_AVPAIR {
+                        let eq = val.iter().position(|b| *b == b'=');
+                        match eq {
+                            Some(i) => {
+                                let name = String::from_utf8_lossy(&val[..i]);
+                                let rest = &val[i + 1..];
+                                let tlv = (rest.len() >= 4
+                                    && u16::from_be_bytes([rest[2], rest[3]]) as usize
+                                        == rest.len() - 4)
+                                    .then(|| (u16::from_be_bytes([rest[0], rest[1]]), &rest[4..]));
+                                if name.trim().eq_ignore_ascii_case("psk") {
+                                    format!(
+                                        "Cisco-AVPair = \"{name}=<hidden, {} characters>\"",
+                                        rest.len()
+                                    )
+                                } else if let Some((t, val)) = tlv
+                                    .filter(|_| ["dhcp-option", "http-tlv"].contains(&name.trim()))
+                                {
+                                    format!(
+                                        "Cisco-AVPair = \"{name}\" type {t} = {}",
+                                        show_value(val)
+                                    )
+                                } else if rest.iter().all(|b| (0x20..=0x7e).contains(b)) {
+                                    format!("Cisco-AVPair = {:?}", String::from_utf8_lossy(val))
+                                } else {
+                                    format!("Cisco-AVPair = \"{name}=\" {}", show_value(rest))
+                                }
+                            }
+                            None => format!("Cisco-AVPair = {}", show_value(val)),
+                        }
+                    } else {
+                        let vname = match vendor {
+                            VENDOR_CISCO => "Cisco".to_string(),
+                            14179 => "Airespace".to_string(),
+                            n => n.to_string(),
+                        };
+                        format!("Vendor-{vname}-{vt} = {}", show_value(val))
+                    });
+                    off += vl;
+                }
+            }
+            _ => out.push(format!(
+                "{} = {}",
+                attr_name(*t)
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("Attr-{t}")),
+                show_value(v)
+            )),
+        }
+    }
+    out
+}
+
 /// Builds requests: used by tests and the `simulate` subcommand.
 pub fn encode_request(
     code: u8,
@@ -280,6 +417,18 @@ pub fn encode_request(
     buf[2..4].copy_from_slice(&len.to_be_bytes());
     let ma = hmac_md5(secret, &buf);
     buf[ma_at + 2..ma_at + 18].copy_from_slice(&ma);
+    buf
+}
+
+/// Builds an Accounting-Request, Disconnect-Request or CoA-Request: the
+/// Message-Authenticator is computed with a zero Request Authenticator, which
+/// is then MD5 over the finished packet and the secret (RFC 2866, 5176, 3579).
+pub fn encode_signed_request(code: u8, id: u8, attrs: &[(u8, Vec<u8>)], secret: &[u8]) -> Vec<u8> {
+    let mut buf = encode_request(code, id, [0u8; 16], attrs, secret);
+    let mut h = Md5::new();
+    h.update(&buf);
+    h.update(secret);
+    buf[4..20].copy_from_slice(&h.finalize());
     buf
 }
 
@@ -439,6 +588,44 @@ mod tests {
         assert_eq!(p.cisco_values("cisco-anonce"), vec![&nonce[..]]);
         assert_eq!(p.cisco_values("CISCO-WLAN-SSID"), vec![&b"Guest"[..]]);
         assert!(p.cisco_values("cisco-bssid").is_empty());
+    }
+
+    #[test]
+    fn describe_masks_secrets() {
+        let raw = encode_request(
+            ACCESS_REQUEST,
+            1,
+            [0u8; 16],
+            &[
+                (ATTR_USER_NAME, b"246f28000001".to_vec()),
+                (
+                    ATTR_USER_PASSWORD,
+                    hide_password(b"246f28000001", SECRET, &[0u8; 16]),
+                ),
+                (ATTR_VENDOR_SPECIFIC, cisco_vsa("cisco-wlan-ssid", b"IoT")),
+                (ATTR_VENDOR_SPECIFIC, cisco_vsa("psk", b"super-secret-pass")),
+                (ATTR_VENDOR_SPECIFIC, cisco_vsa("cisco-anonce", &[0u8; 32])),
+                (4, vec![10, 0, 0, 5]),
+                (8, vec![10, 10, 11, 7]),
+                (
+                    ATTR_VENDOR_SPECIFIC,
+                    cisco_vsa("dhcp-option", &[0, 12, 0, 4, b'p', b'l', b'u', b'g']),
+                ),
+                (61, 19u32.to_be_bytes().to_vec()),
+            ],
+            SECRET,
+        );
+        let d = describe(&Packet::parse(&raw).unwrap().attrs).join("\n");
+        assert!(d.contains("User-Name = \"246f28000001\""), "{d}");
+        assert!(d.contains("User-Password = <hidden"), "{d}");
+        assert!(d.contains("Cisco-AVPair = \"cisco-wlan-ssid=IoT\""), "{d}");
+        assert!(d.contains("psk=<hidden, 17 characters>"), "{d}");
+        assert!(!d.contains("super-secret"), "{d}");
+        assert!(d.contains("NAS-IP-Address = 10.0.0.5"), "{d}");
+        assert!(d.contains("Framed-IP-Address = 10.10.11.7"), "{d}");
+        assert!(d.contains("\"dhcp-option\" type 12 = \"plug\""), "{d}");
+        assert!(d.contains("NAS-Port-Type = 19"), "{d}");
+        assert!(d.contains("\"cisco-anonce=\" 0x0000"), "{d}");
     }
 
     #[test]
