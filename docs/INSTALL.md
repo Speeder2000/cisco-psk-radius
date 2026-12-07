@@ -176,7 +176,7 @@ In the primary's web UI:
 For **iPSK**, also:
 
 3. Pick the SSID's **default PSK** in the SSIDs table and click *Save*. Unlisted clients get it; with none, they are rejected.
-4. Add **devices**: a MAC, a name and the PSK it should get. The easiest way is to let the device try to connect, then click *Add* next to it under *Recent authentications* (the name is prefilled with its hostname, if known). Keep *Reconnect it now* ticked to move it immediately. Untick *Allowed* to block a device.
+4. Add **devices**: a MAC, a name and the PSK it should get. The easiest way is to let the device try to connect, then click *Add* next to it under *Recent authentications* (the name is prefilled with its hostname, if known). Keep *Reconnect it now* ticked to move it immediately. Untick *Allowed* to block a device. Clients not yet listed are highlighted and tagged **new**, and listed ones **listed**. To see only the clients still to sort out, choose *Not listed (new)* with *Latest per client*. Click a column heading in the Devices table to sort by it.
 
 *Recent authentications* shows, for each client, what helps identify it:
 - the **vendor** from the MAC prefix, or *random MAC* for a phone or laptop using a private address
