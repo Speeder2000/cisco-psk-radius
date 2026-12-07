@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! A controller simulator: builds an EasyPSK Access-Request the way a Catalyst
-//! WLC does, for tests and for `easypsk simulate` (checking a deployment
+//! WLC does, for tests and for `cisco-psk-radius simulate` (checking a deployment
 //! without a real controller or client).
 
 use anyhow::{Context, Result, bail};
@@ -207,10 +207,10 @@ pub fn build_accounting(
     radius::encode_signed_request(radius::ACCOUNTING_REQUEST, id, &attrs, secret)
 }
 
-/// `easypsk simulate --server HOST[:PORT] --secret S --ssid SSID (--passphrase P | --mac MAC [--hostname H] [--ip IP])`
+/// `cisco-psk-radius simulate --server HOST[:PORT] --secret S --ssid SSID (--passphrase P | --mac MAC [--hostname H] [--ip IP])`
 pub fn run(args: &[String]) -> Result<()> {
     let mut server = None;
-    let mut secret = std::env::var("EASYPSK_RADIUS_SECRET").ok();
+    let mut secret = std::env::var("CISCO_PSK_RADIUS_SECRET").ok();
     let mut ssid = None;
     let mut pass = None;
     let mut mac = None;
@@ -234,7 +234,7 @@ pub fn run(args: &[String]) -> Result<()> {
             other => bail!("unknown option {other}"),
         }
     }
-    let usage = "usage: easypsk simulate --server HOST[:PORT] --secret SECRET --ssid SSID --passphrase PASSPHRASE   (EasyPSK)\n       easypsk simulate --server HOST[:PORT] --secret SECRET --ssid SSID --mac MAC [--hostname NAME] [--ip IP]   (iPSK; --hostname/--ip also send accounting to port+1)";
+    let usage = "usage: cisco-psk-radius simulate --server HOST[:PORT] --secret SECRET --ssid SSID --passphrase PASSPHRASE   (EasyPSK)\n       cisco-psk-radius simulate --server HOST[:PORT] --secret SECRET --ssid SSID --mac MAC [--hostname NAME] [--ip IP]   (iPSK; --hostname/--ip also send accounting to port+1)";
     let (Some(server), Some(secret), Some(ssid)) = (server, secret, ssid) else {
         bail!(usage)
     };

@@ -7,12 +7,12 @@ use std::sync::OnceLock;
 
 use crate::wpa::MacAddr;
 
-pub const DEFAULT_PATH: &str = "/usr/share/easypsk/oui.txt";
+pub const DEFAULT_PATH: &str = "/usr/share/cisco-psk-radius/oui.txt";
 
 fn table() -> &'static HashMap<[u8; 3], String> {
     static T: OnceLock<HashMap<[u8; 3], String>> = OnceLock::new();
     T.get_or_init(|| {
-        let path = std::env::var("EASYPSK_OUI_FILE").unwrap_or_else(|_| DEFAULT_PATH.into());
+        let path = std::env::var("CISCO_PSK_OUI_FILE").unwrap_or_else(|_| DEFAULT_PATH.into());
         match std::fs::read_to_string(&path) {
             Ok(s) => {
                 let t = parse(&s);

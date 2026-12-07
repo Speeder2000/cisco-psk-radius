@@ -22,7 +22,7 @@
 set -Eeuo pipefail
 
 image="${1:-cisco-psk-radius:dev}"
-id="easypsk-test-$$"
+id="cpsk-test-$$"
 net="$id-net"
 subnet="172.31.253.0/24"
 primary_ip="172.31.253.10"
@@ -53,7 +53,7 @@ fail() { printf '  \033[31mFAIL\033[0m %s\n' "$*"; exit 1; }
 
 common=(
     --network "$net"
-    -e EASYPSK_SYNC_INTERVAL=2
+    -e CISCO_PSK_SYNC_INTERVAL=2
 )
 
 # Runs a command in a throwaway container on the test network.
@@ -76,16 +76,16 @@ anon() { # anon NODE_IP METHOD PATH [JSON]   (no credentials)
 json() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$work/body" "$1"; }
 
 simulate() { # simulate NODE_IP SSID PASSPHRASE -> prints the server's answer
-    on_net /usr/local/bin/easypsk simulate --server "$1" --secret "$secret" --ssid "$2" --passphrase "$3" || true
+    on_net /usr/local/bin/cisco-psk-radius simulate --server "$1" --secret "$secret" --ssid "$2" --passphrase "$3" || true
 }
 
 simulate_mac() { # simulate_mac NODE_IP SSID MAC [NETWORK]   (NETWORK: e.g. container:NAME)
-    docker run --rm --network "${4:-$net}" --entrypoint /usr/local/bin/easypsk "$image" \
+    docker run --rm --network "${4:-$net}" --entrypoint /usr/local/bin/cisco-psk-radius "$image" \
         simulate --server "$1" --secret "$secret" --ssid "$2" --mac "$3" || true
 }
 
 simulate_acct() { # simulate_acct NODE_IP SSID MAC HOSTNAME IP   (auth, then accounting with DHCP details)
-    docker run --rm --network "$net" --entrypoint /usr/local/bin/easypsk "$image" \
+    docker run --rm --network "$net" --entrypoint /usr/local/bin/cisco-psk-radius "$image" \
         simulate --server "$1" --secret "$secret" --ssid "$2" --mac "$3" --hostname "$4" --ip "$5" || true
 }
 
@@ -102,7 +102,7 @@ print(eval(sys.argv[3]))' "$work/body" "$2" "$3"
 wait_healthy() {
     for _ in $(seq 1 40); do
         [ "$(docker inspect -f '{{.State.Health.Status}}' "$1" 2>/dev/null)" = healthy ] && return 0
-        docker exec "$1" /usr/local/bin/easypsk healthcheck >/dev/null 2>&1 && return 0
+        docker exec "$1" /usr/local/bin/cisco-psk-radius healthcheck >/dev/null 2>&1 && return 0
         sleep 1
     done
     fail "$1 did not become healthy"
@@ -112,12 +112,12 @@ echo "== start primary"
 docker network create --subnet "$subnet" "$net" >/dev/null
 mkdir -p "$work/primary" "$work/replica" "$work/replica2"
 docker run -d --name "$id-primary" --ip "$primary_ip" "${common[@]}" \
-    -e EASYPSK_ROLE=primary -e EASYPSK_NODE_NAME=unraid -e EASYPSK_LOG_ATTRIBUTES=true \
+    -e CISCO_PSK_ROLE=primary -e CISCO_PSK_NODE_NAME=unraid -e CISCO_PSK_LOG_ATTRIBUTES=true \
     -v "$work/primary:/data" "$image" >/dev/null
 wait_healthy "$id-primary"
 pass "primary healthy"
 [ -s "$work/primary/master.key" ] || docker exec "$id-primary" test -s /data/master.key || fail "no master key generated"
-[ -s "$work/primary/easypsk.db" ] || docker exec "$id-primary" test -s /data/easypsk.db || fail "database not in /data"
+[ -s "$work/primary/cisco-psk.db" ] || docker exec "$id-primary" test -s /data/cisco-psk.db || fail "database not in /data"
 pass "database and master key are in the mapped /data folder"
 
 echo "== first-time setup on the primary"
@@ -186,7 +186,7 @@ log="$(docker logs "$id-primary" 2>&1)"
 grep -q 'Calling-Station-Id = "24-6f-28-00-00-01"' <<<"$log" || fail "attributes not logged"
 grep -q 'psk=<hidden, 21 characters>' <<<"$log" || fail "reply attributes not logged"
 grep -qF -e iot-shared-passphrase -e "$secret" <<<"$log" && fail "a secret appears in the attribute log"
-pass "EASYPSK_LOG_ATTRIBUTES logs requests and replies without passphrases or secrets"
+pass "CISCO_PSK_LOG_ATTRIBUTES logs requests and replies without passphrases or secrets"
 
 echo "== client details"
 out="$(simulate_acct "$primary_ip" IoT 24:6f:28:00:00:01 shellyplug-s-1A2B3C 10.10.11.23)"
@@ -218,15 +218,15 @@ pass "adding a device sends a signed Disconnect-Request to the controller it use
 
 echo "== start replica without a key"
 docker run -d --name "$id-replica" --ip "$replica_ip" "${common[@]}" \
-    -e EASYPSK_ROLE=replica -e EASYPSK_NODE_NAME=proxmox \
-    -e EASYPSK_PRIMARY_URL="https://$primary_ip:8443" -v "$work/replica:/data" "$image" >/dev/null
+    -e CISCO_PSK_ROLE=replica -e CISCO_PSK_NODE_NAME=proxmox \
+    -e CISCO_PSK_PRIMARY_URL="https://$primary_ip:8443" -v "$work/replica:/data" "$image" >/dev/null
 for _ in $(seq 1 30); do
     [ "$(anon "$replica_ip" GET /healthz)" = 503 ] && break
     sleep 1
 done
 grep -q 'waiting for master key' "$work/body" || fail "replica is not waiting for a key: $(cat "$work/body")"
 pass "replica waits for a master key"
-[ "$(anon "$replica_ip" POST /api/master-key '{"key":"'"$(on_net /usr/local/bin/easypsk gen-key)"'"}')" = 403 ] || fail "replica accepted a wrong key: $(cat "$work/body")"
+[ "$(anon "$replica_ip" POST /api/master-key '{"key":"'"$(on_net /usr/local/bin/cisco-psk-radius gen-key)"'"}')" = 403 ] || fail "replica accepted a wrong key: $(cat "$work/body")"
 pass "replica refuses a key the primary does not accept"
 [ "$(api "$primary_ip" POST /api/master-key/reveal '{"password":"wrong-password"}')" = 403 ] || fail "key revealed with a wrong password"
 [ "$(api "$primary_ip" POST /api/master-key/reveal '{"password":"'"$admin"'"}')" = 200 ] || fail "reveal key: $(cat "$work/body")"
@@ -293,7 +293,7 @@ pass "replica keeps serving while the primary is down, including after a restart
 echo "== promote the replica"
 docker rm -f "$id-replica" >/dev/null
 docker run -d --name "$id-replica" --ip "$replica_ip" "${common[@]}" \
-    -e EASYPSK_ROLE=primary -e EASYPSK_NODE_NAME=proxmox \
+    -e CISCO_PSK_ROLE=primary -e CISCO_PSK_NODE_NAME=proxmox \
     -v "$work/replica:/data" "$image" >/dev/null
 wait_healthy "$id-replica"
 [ "$(api "$replica_ip" POST /api/psks "{\"ssid_id\":$ssid_id,\"label\":\"tenant-c\",\"passphrase\":\"tenant-c-passphrase\"}")" = 200 ] || fail "promoted node refused a write: $(cat "$work/body")"
@@ -303,8 +303,8 @@ pass "promoted replica accepts writes and keeps existing PSKs"
 
 echo "== plan b: copy master.key into a new replica"
 docker run -d --name "$id-replica2" --ip "$replica2_ip" "${common[@]}" \
-    -e EASYPSK_ROLE=replica -e EASYPSK_NODE_NAME=replica2 \
-    -e EASYPSK_PRIMARY_URL="https://$replica_ip:8443" -v "$work/replica2:/data" "$image" >/dev/null
+    -e CISCO_PSK_ROLE=replica -e CISCO_PSK_NODE_NAME=replica2 \
+    -e CISCO_PSK_PRIMARY_URL="https://$replica_ip:8443" -v "$work/replica2:/data" "$image" >/dev/null
 sleep 3
 docker exec -i -u 99:100 "$id-replica2" sh -c 'umask 077; cat > /data/master.key' <<<"$key"
 wait_healthy "$id-replica2"

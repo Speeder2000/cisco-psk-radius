@@ -73,7 +73,7 @@ fn code_name(c: u8) -> String {
     }
 }
 
-/// EASYPSK_LOG_ATTRIBUTES: logs a packet's attributes (secrets masked).
+/// CISCO_PSK_LOG_ATTRIBUTES: logs a packet's attributes (secrets masked).
 fn log_packet(shared: &Shared, dir: &str, peer: SocketAddr, raw: &[u8]) {
     if !shared.cfg.log_attributes {
         return;
@@ -117,7 +117,7 @@ fn admit(shared: &Shared, buf: &[u8], src: SocketAddr) -> Option<(Packet, Vec<u8
         None if pkt.code == STATUS_SERVER
             || (pkt.code == ACCESS_REQUEST && shared.cfg.require_message_authenticator) =>
         {
-            tracing::warn!(%src, "dropping packet without Message-Authenticator (set EASYPSK_REQUIRE_MESSAGE_AUTHENTICATOR=false only for old controllers)");
+            tracing::warn!(%src, "dropping packet without Message-Authenticator (set CISCO_PSK_REQUIRE_MESSAGE_AUTHENTICATOR=false only for old controllers)");
             return None;
         }
         None => {}

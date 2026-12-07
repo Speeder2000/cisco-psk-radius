@@ -329,13 +329,13 @@ impl Shared {
     }
 
     /// First-start work on a primary: imports controllers and the first admin from
-    /// the optional EASYPSK_* variables, or prints a setup code for the web UI.
+    /// the optional CISCO_PSK_* variables, or prints a setup code for the web UI.
     pub fn bootstrap(&self) -> Result<()> {
         if self.cfg.role != Role::Primary {
             if self.cfg.bootstrap_admin_password.is_some() || !self.cfg.bootstrap_clients.is_empty()
             {
                 tracing::warn!(
-                    "EASYPSK_ADMIN_PASSWORD and EASYPSK_RADIUS_* are ignored on a replica: accounts and controllers come from the primary; remove them"
+                    "CISCO_PSK_ADMIN_PASSWORD and CISCO_PSK_RADIUS_* are ignored on a replica: accounts and controllers come from the primary; remove them"
                 );
             }
             return Ok(());
@@ -347,16 +347,16 @@ impl Shared {
                     self.store.insert_client(
                         &c.net.to_string(),
                         &self.keys.seal(&secret),
-                        "imported from EASYPSK_RADIUS_CLIENTS",
+                        "imported from CISCO_PSK_RADIUS_CLIENTS",
                     )?;
                 }
                 tracing::warn!(
                     count = self.cfg.bootstrap_clients.len(),
-                    "imported controllers from EASYPSK_RADIUS_CLIENTS/SECRET into the database; manage them in the web UI and remove the variables"
+                    "imported controllers from CISCO_PSK_RADIUS_CLIENTS/SECRET into the database; manage them in the web UI and remove the variables"
                 );
             } else {
                 tracing::warn!(
-                    "EASYPSK_RADIUS_CLIENTS/SECRET are ignored: controllers are managed in the web UI; remove the variables"
+                    "CISCO_PSK_RADIUS_CLIENTS/SECRET are ignored: controllers are managed in the web UI; remove the variables"
                 );
             }
         }
@@ -367,7 +367,7 @@ impl Shared {
                     &self.cfg.bootstrap_admin_user,
                     &crate::auth::hash_password(pw)?,
                 )?;
-                tracing::warn!(user = %self.cfg.bootstrap_admin_user, "created the web admin from EASYPSK_ADMIN_PASSWORD; remove the variable (change the password in the web UI)");
+                tracing::warn!(user = %self.cfg.bootstrap_admin_user, "created the web admin from CISCO_PSK_ADMIN_PASSWORD; remove the variable (change the password in the web UI)");
             } else {
                 let code = crate::auth::new_setup_code();
                 tracing::warn!("no web admin yet: open the web UI and enter setup code {code}");
@@ -375,7 +375,7 @@ impl Shared {
             }
         } else if self.cfg.bootstrap_admin_password.is_some() {
             tracing::warn!(
-                "EASYPSK_ADMIN_PASSWORD is ignored: the admin account is in the database; remove the variable"
+                "CISCO_PSK_ADMIN_PASSWORD is ignored: the admin account is in the database; remove the variable"
             );
         }
         if self.store.clients()?.is_empty() {

@@ -1347,7 +1347,7 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(
             header::COOKIE,
-            HeaderValue::from_static("a=1; easypsk_session=abc123; b=2"),
+            HeaderValue::from_static("a=1; cisco_psk_session=abc123; b=2"),
         );
         assert_eq!(session_token(&h).as_deref(), Some("abc123"));
         assert_eq!(session_token(&HeaderMap::new()), None);

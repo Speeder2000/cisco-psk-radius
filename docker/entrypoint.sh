@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: MIT
 #
 # Makes /data writable for PUID:PGID (Unraid: 99:100 = nobody:users), then runs
-# easypsk as that user with no capabilities. RADIUS (1812/1813) and the web UI
+# cisco-psk-radius as that user with no capabilities. RADIUS (1812/1813) and the web UI
 # (8443) are above 1024, so no privileges are needed.
 set -eu
 
-data="${EASYPSK_DATA_DIR:-/data}"
+data="${CISCO_PSK_DATA_DIR:-/data}"
 puid="${PUID:-99}"
 pgid="${PGID:-100}"
 
@@ -20,8 +20,8 @@ if [ "$(id -u)" = "0" ]; then
     umask 077
     exec setpriv --reuid="$puid" --regid="$pgid" --clear-groups \
         --inh-caps=-all --bounding-set=-all --no-new-privs \
-        /usr/local/bin/easypsk "$@"
+        /usr/local/bin/cisco-psk-radius "$@"
 fi
 
 umask 077
-exec /usr/local/bin/easypsk "$@"
+exec /usr/local/bin/cisco-psk-radius "$@"

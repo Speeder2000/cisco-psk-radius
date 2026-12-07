@@ -26,8 +26,8 @@ use crate::keys::Keys;
 use crate::state::{AuthEvent, ClientSeen, ReplicaSeen, Shared};
 use crate::store::{SNAPSHOT_FORMAT, Snapshot, now};
 
-pub const SIGNATURE_HEADER: &str = "x-easypsk-signature";
-pub const NODE_HEADER: &str = "x-easypsk-node";
+pub const SIGNATURE_HEADER: &str = "x-cisco-psk-signature";
+pub const NODE_HEADER: &str = "x-cisco-psk-node";
 
 #[derive(Deserialize)]
 pub struct SnapshotQuery {
@@ -306,7 +306,7 @@ pub async fn check_key(cfg: &Config, keys: &Keys) -> Result<()> {
     let base = cfg
         .primary_url
         .as_deref()
-        .context("EASYPSK_PRIMARY_URL is not set")?;
+        .context("CISCO_PSK_PRIMARY_URL is not set")?;
     let (status, sig, body) = fetch(&http_client(), keys, base, &cfg.node_name, "").await?;
     if status == reqwest::StatusCode::UNAUTHORIZED {
         bail!("the primary rejected this key: it is not the primary's master key");

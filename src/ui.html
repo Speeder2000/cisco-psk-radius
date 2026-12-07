@@ -79,7 +79,7 @@
   </form>
   <div id="waitBox" hidden>
     <h2>Waiting for the primary</h2>
-    <p class="muted">This replica has not received any admin account from the primary yet. Check the container log: it needs <code>EASYPSK_PRIMARY_URL</code> pointing at the primary, and the primary must be reachable. Accounts are created on the primary and synced here.</p>
+    <p class="muted">This replica has not received any admin account from the primary yet. Check the container log: it needs <code>CISCO_PSK_PRIMARY_URL</code> pointing at the primary, and the primary must be reachable. Accounts are created on the primary and synced here.</p>
   </div>
 </section>
 
@@ -98,7 +98,7 @@
       </form>
       <div id="keyOut" hidden style="margin-top:10px">
         <div class="row"><span class="code" id="keyText"></span><button type="button" id="keyCopy">Copy</button><button type="button" id="keyHide">Hide</button></div>
-        <p class="muted" style="margin:6px 0 0">Paste it into the replica's web UI (set EASYPSK_ROLE=replica and EASYPSK_PRIMARY_URL first). Anyone with this key can read all PSKs: don't store it anywhere else except an offline backup.</p>
+        <p class="muted" style="margin:6px 0 0">Paste it into the replica's web UI (set CISCO_PSK_ROLE=replica and CISCO_PSK_PRIMARY_URL first). Anyone with this key can read all PSKs: don't store it anywhere else except an offline backup.</p>
       </div>
     </div>
   </section>

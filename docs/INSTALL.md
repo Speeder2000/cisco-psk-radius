@@ -16,7 +16,7 @@ The master key is generated on first start in `/mnt/user/appdata/cisco-psk-radiu
 
 **Networking.** The default `bridge` mode works, and the WLC's real source IP still reaches the container. Disconnect-Requests to the WLC leave from the Unraid host's IP, so that is the address to list under `dynamic-author` on the WLC. If you prefer the container on its own LAN address, choose *Network type: Custom: br0*, give it a fixed IP, and use that IP on the WLC.
 
-**Backup.** Back up the appdata folder. The database is in WAL mode, so stop the container first or back up `easypsk.db`, `easypsk.db-wal` and `easypsk.db-shm` together.
+**Backup.** Back up the appdata folder. The database is in WAL mode, so stop the container first or back up `cisco-psk.db`, `cisco-psk.db-wal` and `cisco-psk.db-shm` together.
 
 ## 2. Replica on Proxmox
 
@@ -27,9 +27,9 @@ mkdir -p /opt/cisco-psk-radius
 docker run -d --name cisco-psk-radius --restart unless-stopped \
   --network host \
   -v /opt/cisco-psk-radius:/data \
-  -e EASYPSK_ROLE=replica \
-  -e EASYPSK_NODE_NAME=proxmox \
-  -e EASYPSK_PRIMARY_URL=https://<unraid-ip>:8443 \
+  -e CISCO_PSK_ROLE=replica \
+  -e CISCO_PSK_NODE_NAME=proxmox \
+  -e CISCO_PSK_PRIMARY_URL=https://<unraid-ip>:8443 \
   -e PUID=1000 -e PGID=1000 \
   ghcr.io/speeder2000/cisco-psk-radius:latest
 ```
@@ -41,7 +41,7 @@ On first start the replica has no master key, so it waits and serves a single pa
 1. In the **primary's** web UI, under *Status*, enter your password and click **Show master key**. Copy the key.
 2. Paste it into the replica's page and click **Save key**. The replica checks the key against the primary (a wrong key is refused), saves it to `/opt/cisco-psk-radius/master.key` and starts normally. Reload the page and log in with the primary's admin account: accounts and controllers are synced from the primary.
 
-Plan b, without the web UI: copy `master.key` from the primary's appdata folder to `/opt/cisco-psk-radius/master.key` (readable by `PUID`, mode 600). The waiting replica picks it up within a few seconds. `docker exec cisco-psk-radius easypsk show-key` on the primary prints the key too.
+Plan b, without the web UI: copy `master.key` from the primary's appdata folder to `/opt/cisco-psk-radius/master.key` (readable by `PUID`, mode 600). The waiting replica picks it up within a few seconds. `docker exec cisco-psk-radius cisco-psk-radius show-key` on the primary prints the key too.
 
 Check the replica:
 - Its web UI shows *Read-only replica* and the time of its last sync.
@@ -49,7 +49,7 @@ Check the replica:
 
 `docker logs cisco-psk-radius` explains any sync error, such as a wrong master key, an unreachable primary or clock skew.
 
-You can run the replica on Unraid and the primary on Proxmox instead. The image and settings are the same; only `EASYPSK_ROLE` and `EASYPSK_PRIMARY_URL` differ.
+You can run the replica on Unraid and the primary on Proxmox instead. The image and settings are the same; only `CISCO_PSK_ROLE` and `CISCO_PSK_PRIMARY_URL` differ.
 
 ## 3. Controller (Catalyst 9800)
 
@@ -123,11 +123,11 @@ Add both servers to one RADIUS group, in the order primary, then replica. Turn o
 radius server EASYPSK-A
  address ipv4 <unraid-ip> auth-port 1812 acct-port 1813
  key 0 <shared secret>
- automate-tester username easypsk-probe probe-on
+ automate-tester username psk-probe probe-on
 radius server EASYPSK-B
  address ipv4 <proxmox-ip> auth-port 1812 acct-port 1813
  key 0 <shared secret>
- automate-tester username easypsk-probe probe-on
+ automate-tester username psk-probe probe-on
 !
 aaa group server radius EASYPSK
  server name EASYPSK-A
@@ -186,7 +186,7 @@ On an **EasyPSK** SSID two PSKs can't share a passphrase, because the server cou
 From any host listed under **Controllers** (add your test machine's IP temporarily), send a request built exactly like a controller's:
 
 ```sh
-docker run --rm --network host --entrypoint easypsk ghcr.io/speeder2000/cisco-psk-radius:latest \
+docker run --rm --network host --entrypoint cisco-psk-radius ghcr.io/speeder2000/cisco-psk-radius:latest \
   simulate --server <node-ip> --secret '<shared secret>' --ssid 'Tenants' --passphrase '<a PSK>'
 ```
 
@@ -194,15 +194,15 @@ The output is `Access-Accept`, followed by the segment the controller would rece
 
 For an iPSK SSID, give a MAC instead of a passphrase: `--ssid 'IoT' --mac 24:6f:28:aa:bb:cc`. The output shows the PSK length, the VLAN and any extra AVPairs that MAC would get.
 
-To see exactly what your WLC sends and what the server answers, set `EASYPSK_LOG_ATTRIBUTES=true` and restart; every packet is logged with its attributes (passwords and PSKs masked). Turn it off again afterwards: it is verbose.
+To see exactly what your WLC sends and what the server answers, set `CISCO_PSK_LOG_ATTRIBUTES=true` and restart; every packet is logged with its attributes (passwords and PSKs masked). Turn it off again afterwards: it is verbose.
 
 ## Failover
 
 | Situation | What to do |
 |---|---|
 | Primary down for a while | Nothing. The WLC uses the replica; PSKs work, but you can't edit them until the primary returns. |
-| Primary lost; you need to edit | On the replica, set `EASYPSK_ROLE=primary` and remove `EASYPSK_PRIMARY_URL`, then restart. It keeps all data and accepts edits. |
-| Old primary comes back | Start it as `replica`, with `EASYPSK_PRIMARY_URL` pointing at the new primary. It keeps its `master.key`, which is the same key. It replaces its copy with the new primary's on the first sync. |
+| Primary lost; you need to edit | On the replica, set `CISCO_PSK_ROLE=primary` and remove `CISCO_PSK_PRIMARY_URL`, then restart. It keeps all data and accepts edits. |
+| Old primary comes back | Start it as `replica`, with `CISCO_PSK_PRIMARY_URL` pointing at the new primary. It keeps its `master.key`, which is the same key. It replaces its copy with the new primary's on the first sync. |
 | Switch back later | Same steps in reverse. |
 
 Never run two primaries at the same time. Each would accept edits that the other never sees.
@@ -219,6 +219,6 @@ Never run two primaries at the same time. Each would accept edits that the other
 | iPSK: client accepted but cannot connect | Its passphrase differs from the PSK the server chose for its MAC (check *Recent authentications*), or the VLAN is missing from the flex profile or the AP trunk. Phones use a random MAC per network: list the MAC the phone shows for this network. |
 | Reconnect: "no reply" | The WLC has no `aaa server radius dynamic-author` entry for this host's IP (the Unraid host IP in bridge mode), or UDP 3799 is blocked. |
 | Reconnect: "client not connected" | The client is not associated right now; it gets the new PSK when it next connects. |
-| Replica: "bad sync token" or "signature does not verify" | The replica's `master.key` differs from the primary's. Stop it, delete its `master.key` and `easypsk.db`, and set it up again. |
+| Replica: "bad sync token" or "signature does not verify" | The replica's `master.key` differs from the primary's. Stop it, delete its `master.key` and `cisco-psk.db`, and set it up again. |
 | Replica: "generated … away from this node's clock" | NTP is not running on one of the hosts. |
 | PSK listed as *undecryptable* | The database was copied without its master key. |

@@ -28,18 +28,18 @@ use crate::config::{Config, Role};
 use crate::state::Shared;
 
 const HELP: &str = "\
-easypsk: RADIUS server for Cisco Catalyst EasyPSK and iPSK
+cisco-psk-radius: RADIUS server for Cisco Catalyst EasyPSK and iPSK
 
 USAGE:
-  easypsk [serve]          run the server (configured by EASYPSK_* environment variables)
-  easypsk show-key         print this node's master key (for a replica, or an offline backup)
-  easypsk gen-key          print a new random master key
-  easypsk healthcheck      exit 0 if the local server is healthy (Docker HEALTHCHECK)
-  easypsk simulate --server HOST[:PORT] --secret SECRET --ssid SSID --passphrase PASSPHRASE
-                           send an EasyPSK Access-Request like a controller would
-  easypsk simulate --server HOST[:PORT] --secret SECRET --ssid SSID --mac MAC [--hostname NAME] [--ip IP]
-                           send an iPSK (MAC filtering) Access-Request, then optionally
-                           accounting with the client's hostname and IP
+  cisco-psk-radius [serve]          run the server (configured by CISCO_PSK_* environment variables)
+  cisco-psk-radius show-key         print this node's master key (for a replica, or an offline backup)
+  cisco-psk-radius gen-key          print a new random master key
+  cisco-psk-radius healthcheck      exit 0 if the local server is healthy (Docker HEALTHCHECK)
+  cisco-psk-radius simulate --server HOST[:PORT] --secret SECRET --ssid SSID --passphrase PASSPHRASE
+                                    send an EasyPSK Access-Request like a controller would
+  cisco-psk-radius simulate --server HOST[:PORT] --secret SECRET --ssid SSID --mac MAC [--hostname NAME] [--ip IP]
+                                    send an iPSK (MAC filtering) Access-Request, then optionally
+                                    accounting with the client's hostname and IP
 
 See README.md for the environment variables.";
 
@@ -52,8 +52,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("show-key") => {
-            let data_dir = std::env::var("EASYPSK_DATA_DIR").unwrap_or_else(|_| "/data".into());
-            match std::env::var("EASYPSK_MASTER_KEY")
+            let data_dir = std::env::var("CISCO_PSK_DATA_DIR").unwrap_or_else(|_| "/data".into());
+            match std::env::var("CISCO_PSK_MASTER_KEY")
                 .ok()
                 .filter(|k| !k.trim().is_empty())
             {
@@ -84,9 +84,9 @@ fn main() -> Result<()> {
 }
 
 fn healthcheck() -> Result<()> {
-    let port = std::env::var("EASYPSK_WEB_PORT").unwrap_or_else(|_| "8443".into());
+    let port = std::env::var("CISCO_PSK_WEB_PORT").unwrap_or_else(|_| "8443".into());
     let tls = !matches!(
-        std::env::var("EASYPSK_WEB_TLS")
+        std::env::var("CISCO_PSK_WEB_TLS")
             .map(|v| v.to_ascii_lowercase())
             .as_deref(),
         Ok("false" | "0" | "no" | "off")
@@ -121,7 +121,7 @@ fn healthcheck() -> Result<()> {
 fn serve() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("EASYPSK_LOG")
+            tracing_subscriber::EnvFilter::try_from_env("CISCO_PSK_LOG")
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with_target(false)
@@ -149,7 +149,7 @@ fn serve() -> Result<()> {
     }
 
     let keys = keys::Keys::load(&cfg)?;
-    let store = store::Store::open(&cfg.data_dir.join("easypsk.db"))?;
+    let store = store::Store::open(&cfg.data_dir.join("cisco-psk.db"))?;
     let shared = Arc::new(Shared::new(cfg, store, keys));
     shared.bootstrap()?;
     shared.reload()?;

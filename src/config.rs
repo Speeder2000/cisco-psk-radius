@@ -38,7 +38,7 @@ pub struct Config {
     pub acct_port: u16,
     /// Controller port for Disconnect-Requests (RFC 5176).
     pub coa_port: u16,
-    /// From EASYPSK_RADIUS_CLIENTS/SECRET: imported into the database once, on
+    /// From CISCO_PSK_RADIUS_CLIENTS/SECRET: imported into the database once, on
     /// a primary whose database has no controllers yet.
     pub bootstrap_clients: Vec<RadiusClient>,
     pub require_message_authenticator: bool,
@@ -50,7 +50,7 @@ pub struct Config {
     pub web_port: u16,
     pub web_tls: bool,
     pub web_tls_names: Vec<String>,
-    /// From EASYPSK_ADMIN_USER/PASSWORD: creates the first admin if none exists.
+    /// From CISCO_PSK_ADMIN_USER/PASSWORD: creates the first admin if none exists.
     pub bootstrap_admin_user: String,
     pub bootstrap_admin_password: Option<String>,
 
@@ -60,7 +60,7 @@ pub struct Config {
 }
 
 fn env(key: &str) -> Option<String> {
-    std::env::var(format!("EASYPSK_{key}"))
+    std::env::var(format!("CISCO_PSK_{key}"))
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -74,7 +74,7 @@ where
         None => Ok(default),
         Some(v) => v
             .parse()
-            .map_err(|e| anyhow::anyhow!("EASYPSK_{key}={v:?}: {e}")),
+            .map_err(|e| anyhow::anyhow!("CISCO_PSK_{key}={v:?}: {e}")),
     }
 }
 
@@ -83,11 +83,11 @@ fn env_bool(key: &str, default: bool) -> Result<bool> {
         None => Ok(default),
         Some(v) if ["1", "true", "yes", "on"].contains(&v.as_str()) => Ok(true),
         Some(v) if ["0", "false", "no", "off"].contains(&v.as_str()) => Ok(false),
-        Some(v) => bail!("EASYPSK_{key}={v:?}: expected true or false"),
+        Some(v) => bail!("CISCO_PSK_{key}={v:?}: expected true or false"),
     }
 }
 
-/// Parses `EASYPSK_RADIUS_CLIENTS`: comma-separated `ip`, `cidr`, `ip=secret` or `cidr=secret`.
+/// Parses `CISCO_PSK_RADIUS_CLIENTS`: comma-separated `ip`, `cidr`, `ip=secret` or `cidr=secret`.
 /// Entries without their own secret use `default_secret`.
 pub fn parse_clients(spec: &str, default_secret: Option<&str>) -> Result<Vec<RadiusClient>> {
     let mut out = Vec::new();
@@ -99,7 +99,7 @@ pub fn parse_clients(spec: &str, default_secret: Option<&str>) -> Result<Vec<Rad
                 default_secret
                     .with_context(|| {
                         format!(
-                            "RADIUS client {entry} has no secret and EASYPSK_RADIUS_SECRET is unset"
+                            "RADIUS client {entry} has no secret and CISCO_PSK_RADIUS_SECRET is unset"
                         )
                     })?
                     .to_string(),
@@ -153,7 +153,7 @@ impl Config {
         {
             None | Some("primary") => Role::Primary,
             Some("replica") => Role::Replica,
-            Some(other) => bail!("EASYPSK_ROLE={other:?}: expected primary or replica"),
+            Some(other) => bail!("CISCO_PSK_ROLE={other:?}: expected primary or replica"),
         };
 
         let default_secret = env("RADIUS_SECRET");
@@ -172,7 +172,7 @@ impl Config {
 
         let primary_url = env("PRIMARY_URL").map(|u| u.trim_end_matches('/').to_string());
         if role == Role::Replica && primary_url.is_none() {
-            bail!("EASYPSK_PRIMARY_URL is required on a replica, e.g. https://10.0.20.10:8443");
+            bail!("CISCO_PSK_PRIMARY_URL is required on a replica, e.g. https://10.0.20.10:8443");
         }
 
         let mut web_tls_names: Vec<String> = env("WEB_TLS_NAMES")
