@@ -9,8 +9,12 @@ services:
     image: ghcr.io/speeder2000/cisco-psk-radius:latest
     container_name: cisco-psk-radius
     restart: unless-stopped
-    # RADIUS on 1812/1813 udp and the web UI on 8443, directly on the host's IP.
-    network_mode: host
+    # Published on the host's IP. Docker keeps the WLC's real source address
+    # for RADIUS, and Disconnect-Requests to the WLC leave from the host's IP.
+    ports:
+      - "1812:1812/udp" # RADIUS authentication
+      - "1813:1813/udp" # RADIUS accounting
+      - "8443:8443/tcp" # web UI and sync
     # Settings: copy .env.example to .env next to this file and fill it in.
     env_file: .env
     volumes:
