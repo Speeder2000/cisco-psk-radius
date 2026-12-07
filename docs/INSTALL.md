@@ -87,6 +87,7 @@ aaa accounting network IPSK-ACCT start-stop group IPSK
 aaa server radius dynamic-author
  client <unraid-ip> server-key 0 <shared secret>
  client <proxmox-ip> server-key 0 <shared secret>
+ port 3799   ! IOS-XE listens on 1700 without this line
 !
 wlan IoT 10 <SSID>
  shutdown
@@ -235,7 +236,7 @@ Never run two primaries at the same time. Each would accept edits that the other
 | Reject, cause 6 | The WLAN is not set to Easy-PSK. A request without `cisco-8021x-data` is a plain MAC-filtering request: if the WLAN is meant to be iPSK, set the SSID's mode to iPSK. |
 | iPSK: "device not listed and the SSID has no default PSK" | Set a default PSK on the SSID, or add the device. |
 | iPSK: client accepted but cannot connect | Its passphrase differs from the PSK the server chose for its MAC (check *Recent authentications*), or the VLAN is missing from the flex profile or the AP trunk. Phones use a random MAC per network: list the MAC the phone shows for this network. |
-| Reconnect: "no reply" | The WLC has no `aaa server radius dynamic-author` entry for this host's IP (the Unraid host IP in bridge mode), or UDP 3799 is blocked. |
+| Reconnect: "no reply" | Under `aaa server radius dynamic-author` the WLC is missing `port 3799` (IOS-XE listens on 1700 by default; alternatively set `CISCO_PSK_COA_PORT=1700`), has no `client` entry for this host's IP (the Unraid host IP in bridge mode), or UDP 3799 is blocked. |
 | Reconnect: "client not connected" | The client is not associated right now; it gets the new PSK when it next connects. |
 | Replica: "bad sync token" or "signature does not verify" | The replica's `master.key` differs from the primary's. Stop it, delete its `master.key` and `cisco-psk.db`, and set it up again. |
 | Replica: "generated … away from this node's clock" | NTP is not running on one of the hosts. |
