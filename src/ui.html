@@ -23,7 +23,7 @@
   h2 { font-size: 15px; margin: 0 0 12px; }
   table { width: 100%; border-collapse: collapse; }
   th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; }
   td.num { font-variant-numeric: tabular-nums; }
   tr.off td { color: var(--muted); }
   .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; border: 1px solid currentColor; }
@@ -52,6 +52,17 @@
   pre.attrs { margin: 4px 0 0; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
   dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0 0 8px; font-size: 12px; }
   dl.kv dt { color: var(--muted); }
+  td.nw, .nw { white-space: nowrap; }
+  th[data-sort] { cursor: pointer; user-select: none; }
+  th[data-sort]:hover { color: var(--text); }
+  th[data-sort].sorted { color: var(--text); }
+  th[data-sort].sorted::after { content: " ▲"; font-size: 10px; }
+  th[data-sort].sorted.desc::after { content: " ▼"; }
+  td .row.act { flex-wrap: nowrap; gap: 6px; }
+  td button { padding: 4px 10px; }
+  .tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 4px; font-size: 11px; font-weight: 600; vertical-align: 1px; border: 1px solid currentColor; }
+  tr.unlisted td:first-child { box-shadow: inset 3px 0 0 var(--warn); }
+  tr.unlisted { background: color-mix(in srgb, var(--warn) 7%, transparent); }
 </style>
 </head>
 <body>
@@ -183,7 +194,7 @@
       <input id="filterDev" placeholder="Filter…" style="width:180px">
     </div>
     <p class="muted" style="margin-top:0">Clients of an iPSK SSID that belong in a group (PSK) other than the SSID's default. Use “Add” in Recent authentications to list a client that has tried to connect. A blocked device is rejected.</p>
-    <table><thead><tr><th>Name</th><th>MAC address</th><th>Hostname / IP</th><th>Group</th><th>State</th><th>First seen</th><th>Last seen</th><th></th></tr></thead><tbody id="devices"></tbody></table>
+    <table><thead id="devHead"><tr><th data-sort="name">Name</th><th data-sort="mac">MAC address</th><th data-sort="host">Hostname / IP</th><th data-sort="group">Group</th><th data-sort="state">State</th><th data-sort="first">First seen</th><th data-sort="last">Last seen</th><th></th></tr></thead><tbody id="devices"></tbody></table>
     <form class="grid writes" id="devForm" style="margin-top:12px">
       <input type="hidden" name="dev_id">
       <label>MAC address<input name="mac" class="secret" placeholder="24:6f:28:aa:bb:cc" required maxlength="17"></label>
@@ -197,10 +208,17 @@
   </section>
 
   <section>
-    <div class="row" style="justify-content:space-between"><h2 id="eventsTitle">Recent authentications</h2><span class="muted">refreshes every 5 s</span></div>
-    <p class="muted" style="margin-top:0">Hostname, IP and DHCP vendor appear once the WLC sends accounting with RADIUS profiling (see docs/INSTALL.md). <i>Details</i> shows every attribute the WLC sent.</p>
+    <div class="row" style="justify-content:space-between"><h2 id="eventsTitle">Recent authentications</h2>
+      <div class="row">
+        <span id="evSummary" class="muted"></span>
+        <select id="evShow" style="width:auto" title="iPSK clients: listed under Devices or not"><option value="">All clients</option><option value="new">Not listed (new)</option><option value="listed">Listed devices</option></select>
+        <label class="row" style="flex-direction:row;align-items:center" title="Show only the latest authentication of each client"><input type="checkbox" id="evLatest" style="width:auto"> Latest per client</label>
+        <span class="muted">refreshes every 5 s</span>
+      </div>
+    </div>
+    <p class="muted" style="margin-top:0">Hostname, IP and DHCP vendor appear once the WLC sends accounting with RADIUS profiling (see docs/INSTALL.md). <i>Details</i> shows every attribute the WLC sent. iPSK clients not yet listed under Devices are marked <span class="tag warn">new</span> and highlighted; listed ones are marked <span class="tag ok">listed</span>.</p>
     <table>
-      <thead><tr><th>Time</th><th>Result</th><th>Client</th><th>SSID</th><th>PSK</th><th>Segment / reason</th><th>Node · AP</th><th></th></tr></thead>
+      <thead><tr><th>Time</th><th>Result</th><th>Client</th><th>SSID</th><th>PSK / group</th><th>Segment / reason</th><th>Node · AP</th><th></th></tr></thead>
       <tbody id="events"></tbody>
     </table>
   </section>
@@ -246,6 +264,13 @@ async function api(path, opts = {}) {
 }
 
 const fmtTime = (t) => (t ? new Date(t * 1000).toLocaleString() : "—");
+// Time only for today, date and time otherwise; the full timestamp goes in a tooltip.
+const shortTime = (t) => {
+  const d = new Date(t * 1000);
+  return d.toDateString() === new Date().toDateString()
+    ? d.toLocaleTimeString()
+    : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+};
 const ago = (t) => {
   if (!t) return "never";
   const s = Math.max(0, Math.round(Date.now() / 1000 - t));
@@ -408,12 +433,12 @@ const join = (...xs) => xs.filter((x) => x != null && x !== "").join(" · ");
 const vendorText = (o) => (o.random_mac ? "random MAC (private address)" : o.vendor || "");
 
 // Name, MAC and identifying details of a client, for a table cell.
-function clientCell(mac, name, vendorish, c) {
+function clientCell(mac, name, vendorish, c, tag) {
   c = c || {};
   const title = name || c.hostname;
   return el("td", {},
-    title ? el("b", {}, title) : null,
-    el("div", { class: "secret" + (title ? " sub" : "") }, mac || "—"),
+    title ? el("b", {}, title) : null, title ? tag : null,
+    el("div", { class: "secret" + (title ? " sub" : "") }, mac || "—", title ? null : tag),
     el("div", { class: "sub" }, join(vendorText(vendorish), c.device_type, c.hostname && c.hostname !== title ? c.hostname : null, c.ip, c.dhcp_vendor)));
 }
 
@@ -426,31 +451,53 @@ function kv(pairs) {
 const openDetails = new Set();
 
 async function loadEvents() {
-  if (!state.session || !state.session.authenticated) return;
+  // Wait for the device list, or every client would briefly show as new.
+  if (!state.session || !state.session.authenticated || !state.loaded) return;
   try {
     const ev = await api("/api/events");
     const known = new Map(state.devices.map((d) => [d.mac, d]));
     const nodes = new Set(ev.map((e) => e.node));
     $("#eventsTitle").textContent = isReplica() ? "Recent authentications (this replica)" : nodes.size > 1 ? "Recent authentications (all nodes)" : "Recent authentications";
     const rows = [];
-    for (const e of ev.slice(0, 100)) {
-      const dev = known.get(e.client_mac);
+    const show = $("#evShow").value;
+    const latest = $("#evLatest").checked;
+    const seen = new Set();
+    const unlisted = new Set();
+    for (const e of ev) if (e.mode === "ipsk" && e.client_mac && !known.has(e.client_mac)) unlisted.add(e.client_mac);
+    $("#evSummary").textContent = unlisted.size ? `${unlisted.size} client${unlisted.size === 1 ? "" : "s"} not listed` : "";
+    let shown = 0;
+    for (const e of ev) {
+      if (shown >= 100) break;
+      const ipsk = e.mode === "ipsk" && e.client_mac;
+      const dev = ipsk ? known.get(e.client_mac) : null;
+      if (show === "new" && (!ipsk || dev)) continue;
+      if (show === "listed" && !dev) continue;
+      if (latest) {
+        const who = e.client_mac || e.node + "/" + e.seq;
+        if (seen.has(who)) continue;
+        seen.add(who);
+      }
+      shown++;
       const c = e.client || {};
       const key = e.node + "/" + e.seq;
+      const tag = !ipsk ? null
+        : !dev ? el("span", { class: "tag warn", title: "Not listed under Devices: gets the SSID's default group" }, "new")
+        : !dev.enabled ? el("span", { class: "tag bad", title: "Listed and blocked" }, "blocked")
+        : el("span", { class: "tag ok", title: `Listed under Devices as ${dev.name || dev.mac}` }, "listed");
       let action = null;
-      if (e.mode === "ipsk" && e.client_mac && !isReplica())
+      if (ipsk && !isReplica())
         action = dev ? el("button", { onclick: () => editDevice(dev) }, "Edit")
-                     : el("button", { onclick: () => newDevice(e.client_mac, c.hostname) }, "Add");
+                     : el("button", { class: "primary", onclick: () => newDevice(e.client_mac, c.hostname) }, "Add");
       const toggle = el("button", { onclick: () => { openDetails.has(key) ? openDetails.delete(key) : openDetails.add(key); loadEvents(); } }, openDetails.has(key) ? "Hide" : "Details");
-      rows.push(el("tr", {},
-        el("td", {}, fmtTime(e.at)),
+      rows.push(el("tr", { class: ipsk && !dev ? "unlisted" : "" },
+        el("td", { class: "nw", title: fmtTime(e.at) }, shortTime(e.at)),
         el("td", {}, el("span", { class: "pill " + (e.result === "accept" ? "ok" : "bad") }, e.result)),
-        clientCell(e.client_mac, e.device, e, c),
+        clientCell(e.client_mac, (dev && dev.name) || e.device, e, c, tag),
         el("td", {}, e.ssid, el("div", { class: "sub" }, e.mode === "ipsk" ? "iPSK" : "EasyPSK")),
-        el("td", {}, e.psk || ""),
-        el("td", {}, e.result === "accept" ? (e.segment ? segText(e.segment.type, e.segment.value || "") : "") : e.reason),
-        el("td", {}, e.node, el("div", { class: "sub" }, e.ap ? "AP " + e.ap : "")),
-        el("td", {}, el("div", { class: "row" }, action, toggle))));
+        el("td", { class: "nw" }, e.psk || ""),
+        el("td", { class: "nw" }, e.result === "accept" ? (e.segment ? segText(e.segment.type, e.segment.value || "") : "") : e.reason),
+        el("td", {}, e.node, el("div", { class: "sub nw" }, e.ap ? "AP " + e.ap : "")),
+        el("td", {}, el("div", { class: "row act" }, action, toggle))));
       if (openDetails.has(key)) {
         rows.push(el("tr", { class: "details" }, el("td", { colSpan: 8 },
           kv([
@@ -470,7 +517,7 @@ async function loadEvents() {
       }
     }
     $("#events").replaceChildren(...rows);
-    if (!ev.length) $("#events").append(el("tr", {}, el("td", { colSpan: 8, class: "muted" }, "Nothing yet.")));
+    if (!shown) $("#events").append(el("tr", {}, el("td", { colSpan: 8, class: "muted" }, ev.length ? "No authentications match the filter." : "Nothing yet.")));
   } catch (e) { /* keep last view */ }
 }
 
@@ -488,18 +535,51 @@ function renderClients() {
   if (!state.clients.length) $("#clients").append(el("tr", {}, el("td", { colSpan: 4, class: "bad" }, "No controllers yet: RADIUS requests are ignored until you add one.")));
 }
 
+// Devices table sort: column key and direction, remembered in this browser.
+const devSort = (() => { try { return JSON.parse(localStorage.getItem("devSort")) || { key: "name", desc: false }; } catch { return { key: "name", desc: false }; } })();
+const ipKey = (ip) => (ip ? ip.split(".").map((n) => n.padStart(3, "0")).join(".") : "");
+const devSortValue = {
+  name: (d) => (d.name || "").toLowerCase(),
+  mac: (d) => d.mac,
+  host: (d) => ((d.client || {}).hostname || "").toLowerCase() || "\uffff" + ipKey((d.client || {}).ip),
+  group: (d) => (d.psk_id == null ? " " : (d.psk || "?").toLowerCase()), // SSID default first
+  state: (d) => (d.enabled ? 1 : 2),
+  first: (d) => (d.client || {}).first_seen || 0,
+  last: (d) => (d.client || {}).last_seen || 0,
+};
+function sortDevices(list) {
+  const f = devSortValue[devSort.key] || devSortValue.name;
+  const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  // Empty names, hosts and never-seen devices go last in either direction.
+  const blank = (v) => v === "" || v === 0;
+  return list.slice().sort((a, b) => {
+    const va = f(a), vb = f(b);
+    if (blank(va) !== blank(vb)) return blank(va) ? 1 : -1;
+    const r = cmp(va, vb) || cmp(a.mac, b.mac);
+    return devSort.desc ? -r : r;
+  });
+}
+function renderDevHead() {
+  for (const th of document.querySelectorAll("#devHead th[data-sort]")) {
+    th.classList.toggle("sorted", th.dataset.sort === devSort.key);
+    th.classList.toggle("desc", th.dataset.sort === devSort.key && devSort.desc);
+    th.title = "Sort by " + th.textContent.trim().toLowerCase();
+  }
+}
+
 function renderDevices() {
   const ft = $("#filterDev").value.toLowerCase();
-  const list = state.devices.filter((d) => !ft || (d.name + " " + d.mac + " " + (d.psk || "") + " " + d.note).toLowerCase().includes(ft));
+  const list = sortDevices(state.devices.filter((d) => !ft || (d.name + " " + d.mac + " " + (d.psk || "") + " " + d.note + " " + ((d.client || {}).hostname || "") + " " + ((d.client || {}).ip || "")).toLowerCase().includes(ft)));
+  renderDevHead();
   $("#devices").replaceChildren(...list.map((d) => { const c = d.client || {}; return el("tr", { class: d.enabled ? "" : "off", title: d.note || "" },
     el("td", {}, el("b", {}, d.name || "—"), d.note ? el("div", { class: "muted" }, d.note) : null),
     el("td", {}, el("div", { class: "secret" }, d.mac), el("div", { class: "sub" }, join(vendorText(d), c.device_type))),
     el("td", {}, c.hostname || "", el("div", { class: "sub" }, join(c.ip, c.dhcp_vendor))),
-    el("td", {}, d.psk_id == null ? el("span", { class: "muted" }, "SSID default") : (d.psk ?? "?")),
+    el("td", { class: "nw" }, d.psk_id == null ? el("span", { class: "muted" }, "SSID default") : (d.psk ?? "?")),
     el("td", {}, el("span", { class: "pill " + (d.enabled ? "ok" : "bad") }, d.enabled ? "allowed" : "blocked")),
-    el("td", { title: c.first_seen ? fmtTime(c.first_seen) : "" }, c.first_seen ? new Date(c.first_seen * 1000).toLocaleDateString() : el("span", { class: "muted" }, "—")),
-    el("td", { title: c.last_seen ? fmtTime(c.last_seen) : "" }, c.last_seen ? ago(c.last_seen) : el("span", { class: "muted" }, "never"), c.last_node ? el("div", { class: "sub" }, c.last_node) : null),
-    el("td", {}, el("div", { class: "row" },
+    el("td", { class: "nw", title: c.first_seen ? fmtTime(c.first_seen) : "" }, c.first_seen ? new Date(c.first_seen * 1000).toLocaleDateString() : el("span", { class: "muted" }, "—")),
+    el("td", { class: "nw", title: c.last_seen ? fmtTime(c.last_seen) : "" }, c.last_seen ? ago(c.last_seen) : el("span", { class: "muted" }, "never"), c.last_node ? el("div", { class: "sub" }, c.last_node) : null),
+    el("td", {}, el("div", { class: "row act" },
       el("button", { disabled: isReplica(), onclick: () => editDevice(d) }, "Edit"),
       el("button", { title: "Disconnect it so it reconnects with its current PSK", onclick: () => reconnect(d.mac) }, "Reconnect"),
       el("button", { class: "danger", disabled: isReplica(), onclick: () => delDevice(d) }, "Delete")))); }));
@@ -571,6 +651,8 @@ async function loadAll() {
   try {
     [state.status, state.ssids, state.psks, state.clients, state.devices] = await Promise.all([api("/api/status"), api("/api/ssids"), api("/api/psks"), api("/api/clients"), api("/api/devices")]);
     renderStatus(); renderSsids(); renderPsks(); renderClients(); renderDevices();
+    state.loaded = true;
+    loadEvents(); // re-mark listed/new against the current device list
   } catch (e) { if (state.session && state.session.authenticated) toast(e.message, true); }
 }
 
@@ -627,7 +709,7 @@ async function refreshSession() {
   $("#loginForm").hidden = s.setup_required || s.waiting_for_sync;
   if (authed) {
     $("#userName").textContent = s.user;
-    loadAll(); loadEvents();
+    loadAll();
   }
 }
 
@@ -652,7 +734,7 @@ $("#loginForm").addEventListener("submit", async (ev) => {
 
 $("#logoutBtn").addEventListener("click", async () => {
   await fetch("/api/logout", { method: "POST" }).catch(() => {});
-  state.psks = []; state.clients = []; state.devices = [];
+  state.psks = []; state.clients = []; state.devices = []; state.loaded = false;
   $("#psks").replaceChildren(); $("#clients").replaceChildren(); $("#devices").replaceChildren(); hideKey();
   refreshSession();
 });
@@ -790,6 +872,17 @@ $("#pskForm").addEventListener("submit", async (ev) => {
 });
 
 $("#filterDev").addEventListener("input", renderDevices);
+$("#devHead").addEventListener("click", (ev) => {
+  const th = ev.target.closest("th[data-sort]");
+  if (!th) return;
+  // Same column: reverse. New column: dates newest first, everything else A to Z.
+  if (devSort.key === th.dataset.sort) devSort.desc = !devSort.desc;
+  else { devSort.key = th.dataset.sort; devSort.desc = ["first", "last"].includes(th.dataset.sort); }
+  try { localStorage.setItem("devSort", JSON.stringify(devSort)); } catch {}
+  renderDevices();
+});
+$("#evShow").addEventListener("change", loadEvents);
+$("#evLatest").addEventListener("change", loadEvents);
 $("#devCancel").addEventListener("click", resetDevForm);
 $("#devForm").addEventListener("submit", async (ev) => {
   ev.preventDefault();
