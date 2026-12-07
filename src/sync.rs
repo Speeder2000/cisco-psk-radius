@@ -70,6 +70,7 @@ pub async fn serve_snapshot(
                 psks: vec![],
                 clients: vec![],
                 admins: vec![],
+                devices: vec![],
             });
         }
         shared.store.snapshot()

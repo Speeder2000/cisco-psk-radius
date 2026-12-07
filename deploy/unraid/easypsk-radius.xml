@@ -10,7 +10,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/Speeder2000/easypsk-radius/issues</Support>
   <Project>https://github.com/Speeder2000/easypsk-radius</Project>
-  <Overview>RADIUS server for Cisco Catalyst EasyPSK: many WPA2 passphrases on one SSID, each mapped to its own VLAN or UDN. Includes a web UI to manage SSIDs and PSKs and primary/replica redundancy: run this container as the primary on one host and a second copy as a replica on another, and list both on the WLC. No passwords or keys go in these settings: on first start the log shows a setup code to create the web admin, controllers and their RADIUS secrets are added in the web UI, and a replica asks for the primary's master key in its own web UI. Everything (database, master key, web certificate) is stored in the appdata folder.</Overview>
+  <Overview>RADIUS server for Cisco Catalyst iPSK (identity PSK, works with FlexConnect local switching) and EasyPSK: many WPA2 passphrases on one SSID, each mapped to its own VLAN or UDN. iPSK picks the key by device MAC, with a default key for unlisted devices. Includes a web UI to manage SSIDs and PSKs and primary/replica redundancy: run this container as the primary on one host and a second copy as a replica on another, and list both on the WLC. No passwords or keys go in these settings: on first start the log shows a setup code to create the web admin, controllers and their RADIUS secrets are added in the web UI, and a replica asks for the primary's master key in its own web UI. Everything (database, master key, web certificate) is stored in the appdata folder.</Overview>
   <Category>Network:Other Security:</Category>
   <WebUI>https://[IP]:[PORT:8443]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/Speeder2000/easypsk-radius/main/deploy/unraid/easypsk-radius.xml</TemplateURL>
@@ -18,7 +18,7 @@
   <ExtraParams>--restart=unless-stopped</ExtraParams>
   <PostArgs/>
   <CPUset/>
-  <Requires>A Cisco Catalyst 9800 WLC (IOS XE 17.5 or later) with an EasyPSK WLAN using WPA2-Personal, MAC filtering on, FT and PMF off. See docs/INSTALL.md.</Requires>
+  <Requires>A Cisco Catalyst 9800 WLC with a WPA2-Personal WLAN using MAC filtering (iPSK), or Easy-PSK with FT and PMF off (EasyPSK, IOS XE 17.5+). See docs/INSTALL.md.</Requires>
   <Config Name="RADIUS authentication" Target="1812" Default="1812" Mode="udp" Description="Point the WLC's RADIUS authentication port here." Type="Port" Display="always" Required="true" Mask="false">1812</Config>
   <Config Name="RADIUS accounting" Target="1813" Default="1813" Mode="udp" Description="Optional RADIUS accounting (logged only)." Type="Port" Display="always" Required="false" Mask="false">1813</Config>
   <Config Name="Web UI (HTTPS)" Target="8443" Default="8443" Mode="tcp" Description="Management UI, and the port a replica syncs from. Keep it on your LAN or management network." Type="Port" Display="always" Required="true" Mask="false">8443</Config>
@@ -30,6 +30,7 @@
   <Config Name="Require Message-Authenticator" Target="EASYPSK_REQUIRE_MESSAGE_AUTHENTICATOR" Default="true" Mode="" Description="Drop Access-Requests without Message-Authenticator (BlastRADIUS protection). Catalyst 9800 sends it; set false only for older controllers." Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
   <Config Name="Web HTTPS" Target="EASYPSK_WEB_TLS" Default="true" Mode="" Description="Serve the UI over HTTPS with a self-signed certificate (appdata/tls; replace cert.pem and key.pem with your own). false = plain HTTP behind your own reverse proxy." Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
   <Config Name="Certificate names" Target="EASYPSK_WEB_TLS_NAMES" Default="" Mode="" Description="Extra DNS names or IPs for the generated certificate, comma separated. Delete appdata/tls to regenerate." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Log RADIUS attributes" Target="EASYPSK_LOG_ATTRIBUTES" Default="false" Mode="" Description="true: log every attribute the WLC sends and the server answers (passwords and PSKs masked). For setup and troubleshooting; verbose." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
   <Config Name="Log level" Target="EASYPSK_LOG" Default="info" Mode="" Description="info, debug or warn." Type="Variable" Display="advanced" Required="false" Mask="false">info</Config>
   <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User ID that owns the appdata files." Type="Variable" Display="advanced" Required="true" Mask="false">99</Config>
   <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group ID that owns the appdata files." Type="Variable" Display="advanced" Required="true" Mask="false">100</Config>

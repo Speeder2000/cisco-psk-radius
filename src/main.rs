@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
-//! EasyPSK RADIUS: a RADIUS server for Cisco Catalyst EasyPSK, with a web UI
+//! EasyPSK RADIUS: a RADIUS server for Cisco Catalyst EasyPSK and identity PSK
+//! (iPSK), with a web UI
 //! and primary/replica redundancy, in one container.
 
 mod auth;
+mod coa;
 mod config;
 mod easypsk;
+mod ipsk;
 mod keys;
 mod keysetup;
 mod radius;
@@ -23,7 +26,7 @@ use crate::config::{Config, Role};
 use crate::state::Shared;
 
 const HELP: &str = "\
-easypsk: RADIUS server for Cisco Catalyst EasyPSK
+easypsk: RADIUS server for Cisco Catalyst EasyPSK and iPSK
 
 USAGE:
   easypsk [serve]          run the server (configured by EASYPSK_* environment variables)
@@ -32,6 +35,8 @@ USAGE:
   easypsk healthcheck      exit 0 if the local server is healthy (Docker HEALTHCHECK)
   easypsk simulate --server HOST[:PORT] --secret SECRET --ssid SSID --passphrase PASSPHRASE
                            send an EasyPSK Access-Request like a controller would
+  easypsk simulate --server HOST[:PORT] --secret SECRET --ssid SSID --mac MAC
+                           send an iPSK (MAC filtering) Access-Request
 
 See README.md for the environment variables.";
 

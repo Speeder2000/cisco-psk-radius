@@ -1,6 +1,6 @@
 # Installing easypsk-radius
 
-You need two hosts, for example Unraid and Proxmox, that the WLC can reach on UDP 1812/1813 and that can reach each other on TCP 8443. Keep both clocks in sync with NTP: a replica refuses snapshots that are more than 5 minutes off.
+You need two hosts, for example Unraid and Proxmox, that the WLC can reach on UDP 1812/1813 and that can reach each other on TCP 8443. For iPSK reconnects, the hosts send to the WLC on UDP 3799. Keep both clocks in sync with NTP: a replica refuses snapshots that are more than 5 minutes off.
 
 The image is `ghcr.io/speeder2000/easypsk-radius:latest` (amd64 and arm64), published by this repository's GitHub Actions. To build it yourself instead, run `docker build -t easypsk-radius .` in a checkout and use that name.
 
@@ -14,7 +14,7 @@ The image is `ghcr.io/speeder2000/easypsk-radius:latest` (amd64 and arm64), publ
 
 The master key is generated on first start in `/mnt/user/appdata/easypsk-radius/master.key`. It decrypts the stored PSKs and controller secrets: keep an offline copy with your backups.
 
-**Networking.** The default `bridge` mode works, and the WLC's real source IP still reaches the container. If you prefer the container on its own LAN address, choose *Network type: Custom: br0*, give it a fixed IP, and use that IP on the WLC.
+**Networking.** The default `bridge` mode works, and the WLC's real source IP still reaches the container. Disconnect-Requests to the WLC leave from the Unraid host's IP, so that is the address to list under `dynamic-author` on the WLC. If you prefer the container on its own LAN address, choose *Network type: Custom: br0*, give it a fixed IP, and use that IP on the WLC.
 
 **Backup.** Back up the appdata folder. The database is in WAL mode, so stop the container first or back up `easypsk.db`, `easypsk.db-wal` and `easypsk.db-shm` together.
 
@@ -51,7 +51,62 @@ Check the replica:
 
 You can run the replica on Unraid and the primary on Proxmox instead. The image and settings are the same; only `EASYPSK_ROLE` and `EASYPSK_PRIMARY_URL` differ.
 
-## 3. Controller (Catalyst 9800, IOS XE 17.5+)
+## 3. Controller (Catalyst 9800)
+
+### 3a. iPSK (works with FlexConnect local switching)
+
+```text
+radius server IPSK-A
+ address ipv4 <unraid-ip> auth-port 1812 acct-port 1813
+ key 0 <shared secret>
+ automate-tester username ipsk-probe probe-on
+radius server IPSK-B
+ address ipv4 <proxmox-ip> auth-port 1812 acct-port 1813
+ key 0 <shared secret>
+ automate-tester username ipsk-probe probe-on
+!
+aaa group server radius IPSK
+ server name IPSK-A
+ server name IPSK-B
+ deadtime 1
+!
+radius-server dead-criteria time 5 tries 3
+aaa authorization network IPSK-AUTHZ group IPSK
+!
+! lets the server disconnect a client so it reconnects with a new PSK/VLAN
+aaa server radius dynamic-author
+ client <unraid-ip> server-key 0 <shared secret>
+ client <proxmox-ip> server-key 0 <shared secret>
+!
+wlan IoT 10 <SSID>
+ shutdown
+ mac-filtering IPSK-AUTHZ
+ no security wpa akm dot1x
+ no security wpa akm sae
+ security wpa akm psk
+ security wpa psk set-key ascii 0 <any passphrase: the server's answer replaces it>
+ no security ft
+ no shutdown
+!
+wireless profile policy IoT-POLICY
+ shutdown
+ aaa-override
+ no central switching
+ central authentication
+ vlan <default VLAN>
+ no shutdown
+!
+! FlexConnect: every VLAN a PSK can assign must be in the flex profile
+wireless profile flex <flex-profile>
+ vlan-name vlan111
+  vlan-id 111
+ vlan-name vlan112
+  vlan-id 112
+```
+
+Use WPA2 only (no SAE/WPA3 transition): iPSK with SAE depends on the release, and many IoT radios fail in transition mode. The AP switch ports must trunk every VLAN.
+
+### 3b. EasyPSK (central switching, IOS XE 17.5+)
 
 Add both servers to one RADIUS group, in the order primary, then replica. Turn on dead-server detection so the WLC fails over quickly. The probe user does not exist, so the probe is rejected, but any answer proves the server is alive.
 
@@ -88,18 +143,25 @@ Configure the WLAN:
 
 CLI keywords for Easy-PSK differ between releases. Check the *Easy PSK* chapter of the configuration guide for your version.
 
-## 4. Add SSIDs and PSKs
+## 4. Add SSIDs, PSKs and devices
 
 In the primary's web UI:
 
-1. Add the SSID exactly as it is broadcast. It is case-sensitive and is part of the key math.
+1. Add the SSID exactly as it is broadcast (case-sensitive), with mode **iPSK** or **EasyPSK** to match the WLAN.
 2. Add one PSK per tenant or device group. Each PSK has:
    - a label
    - a passphrase (the ⟳ button generates one)
    - a segment: none, a VLAN ID or name, or a UDN private group ID
    - an optional start and expiry time
 
-Two PSKs on the same SSID can't share a passphrase, because the server couldn't tell them apart. Changes reach the replica within the sync interval (10 s by default). Every successful or rejected authentication appears under *Recent authentications* on the node that handled it.
+For **iPSK**, also:
+
+3. Pick the SSID's **default PSK** in the SSIDs table and click *Save*. Unlisted clients get it; with none, they are rejected.
+4. Add **devices**: a MAC, a name and the PSK it should get. The easiest way is to let the device try to connect, then click *Add* next to it under *Recent authentications*. Keep *Reconnect it now* ticked to move it immediately. Untick *Allowed* to block a device.
+
+Example matching a local/cloud IoT split: PSKs `iot-cloud` (VLAN 112) and `iot-local` (VLAN 111, extra AVPair `private-group-id=iot-local`) with the same passphrase, `iot-cloud` as the default, and each local-control device listed with `iot-local`.
+
+On an **EasyPSK** SSID two PSKs can't share a passphrase, because the server couldn't tell them apart. Changes reach the replica within the sync interval (10 s by default). Every successful or rejected authentication appears under *Recent authentications* on the node that handled it.
 
 ## 5. Test without a client
 
@@ -111,6 +173,10 @@ docker run --rm --network host --entrypoint easypsk ghcr.io/speeder2000/easypsk-
 ```
 
 The output is `Access-Accept`, followed by the segment the controller would receive. A wrong passphrase gives `Access-Reject` with `cisco-easy-psk-error-cause=2`. Run it against both nodes.
+
+For an iPSK SSID, give a MAC instead of a passphrase: `--ssid 'IoT' --mac 24:6f:28:aa:bb:cc`. The output shows the PSK length, the VLAN and any extra AVPairs that MAC would get.
+
+To see exactly what your WLC sends and what the server answers, set `EASYPSK_LOG_ATTRIBUTES=true` and restart; every packet is logged with its attributes (passwords and PSKs masked). Turn it off again afterwards: it is verbose.
 
 ## Failover
 
@@ -130,7 +196,11 @@ Never run two primaries at the same time. Each would accept edits that the other
 | No reply at all (WLC marks the server dead) | The WLC's source IP is not listed under **Controllers**, the secret is wrong, or Message-Authenticator is missing. Each case is logged as a warning. |
 | Reject, cause 2 | The passphrase is not configured on that SSID, the SSID name differs (case, spaces), or the PSK is disabled, expired or not yet valid. |
 | Reject, cause 5 | PMF or FT is enabled on the WLAN. |
-| Reject, cause 6 | The WLAN is not set to Easy-PSK. A request without `cisco-8021x-data` is a plain MAC-filtering request. |
+| Reject, cause 6 | The WLAN is not set to Easy-PSK. A request without `cisco-8021x-data` is a plain MAC-filtering request: if the WLAN is meant to be iPSK, set the SSID's mode to iPSK. |
+| iPSK: "device not listed and the SSID has no default PSK" | Set a default PSK on the SSID, or add the device. |
+| iPSK: client accepted but cannot connect | Its passphrase differs from the PSK the server chose for its MAC (check *Recent authentications*), or the VLAN is missing from the flex profile or the AP trunk. Phones use a random MAC per network: list the MAC the phone shows for this network. |
+| Reconnect: "no reply" | The WLC has no `aaa server radius dynamic-author` entry for this host's IP (the Unraid host IP in bridge mode), or UDP 3799 is blocked. |
+| Reconnect: "client not connected" | The client is not associated right now; it gets the new PSK when it next connects. |
 | Replica: "bad sync token" or "signature does not verify" | The replica's `master.key` differs from the primary's. Stop it, delete its `master.key` and `easypsk.db`, and set it up again. |
 | Replica: "generated … away from this node's clock" | NTP is not running on one of the hosts. |
 | PSK listed as *undecryptable* | The database was copied without its master key. |

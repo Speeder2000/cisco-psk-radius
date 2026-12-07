@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Shared runtime state: the in-memory candidate set, recent auth events and sync status.
 //!
+//! EasyPSK SSIDs are searched by handshake MIC; iPSK SSIDs by the client's MAC
+//! address (its device entry, else the SSID's default PSK).
+//!
 //! The PMK depends only on (passphrase, SSID), so it is derived once when a PSK
 //! is loaded and cached here. A request then costs one HMAC-SHA1 PRF block plus
 //! one MIC per candidate (microseconds) instead of 4096 PBKDF2 rounds each.
@@ -16,7 +19,7 @@ use crate::auth::{Sessions, Throttle};
 use crate::config::{Config, RadiusClient, Role, lookup_secret, parse_net};
 use crate::keys::Keys;
 use crate::store::{Store, now};
-use crate::wpa::{Handshake, Pmk, derive_pmk};
+use crate::wpa::{Handshake, MacAddr, Pmk, derive_pmk};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", content = "value", rename_all = "lowercase")]
@@ -38,12 +41,30 @@ impl Segment {
 
 pub struct Candidate {
     pub psk_id: i64,
+    pub ssid: String,
     pub label: String,
     pub passphrase: String,
     pub pmk: Pmk,
     pub segment: Segment,
     pub valid_from: i64,
     pub expire_at: Option<i64>,
+    /// Extra Cisco-AVPairs (`name=value`).
+    pub avpairs: Vec<String>,
+}
+
+/// An iPSK device entry.
+#[derive(Debug, Clone)]
+pub struct Device {
+    pub name: String,
+    pub psk_id: Option<i64>,
+    pub enabled: bool,
+}
+
+/// Where an iPSK answer came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpskSource {
+    Device,
+    Default,
 }
 
 impl Candidate {
@@ -54,7 +75,13 @@ impl Candidate {
 
 #[derive(Default)]
 pub struct Candidates {
+    /// EasyPSK SSIDs only: candidates searched by MIC.
     pub by_ssid: HashMap<String, Vec<Arc<Candidate>>>,
+    /// Every enabled PSK, by id.
+    pub by_id: HashMap<i64, Arc<Candidate>>,
+    /// iPSK SSIDs and their default PSK.
+    pub ipsk_ssids: HashMap<String, Option<i64>>,
+    pub devices: HashMap<MacAddr, Device>,
     /// Controllers allowed to send RADIUS, with their decrypted shared secrets.
     pub clients: Vec<RadiusClient>,
     pub db_id: String,
@@ -64,7 +91,47 @@ pub struct Candidates {
 
 impl Candidates {
     pub fn count(&self) -> usize {
-        self.by_ssid.values().map(Vec::len).sum()
+        self.by_id.len()
+    }
+
+    pub fn is_ipsk(&self, ssid: &str) -> bool {
+        self.ipsk_ssids.contains_key(ssid)
+    }
+
+    /// iPSK: the PSK for `mac` on `ssid`: its device entry's PSK if that is
+    /// valid on this SSID, else the SSID's default. `Err` explains a rejection.
+    pub fn ipsk_lookup(
+        &self,
+        ssid: &str,
+        mac: &MacAddr,
+        t: i64,
+    ) -> Result<(Arc<Candidate>, IpskSource, Option<&Device>), String> {
+        let Some(default) = self.ipsk_ssids.get(ssid) else {
+            return Err(format!("SSID {ssid:?} is not an iPSK SSID here"));
+        };
+        let usable = |id: &i64| {
+            self.by_id
+                .get(id)
+                .filter(|c| c.ssid == ssid && c.valid_at(t))
+                .cloned()
+        };
+        let device = self.devices.get(mac);
+        if let Some(d) = device {
+            if !d.enabled {
+                return Err("device is blocked".into());
+            }
+            if let Some(c) = d.psk_id.as_ref().and_then(usable) {
+                return Ok((c, IpskSource::Device, device));
+            }
+        }
+        match default.as_ref().and_then(usable) {
+            Some(c) => Ok((c, IpskSource::Default, device)),
+            None => Err(if default.is_some() {
+                "the SSID's default PSK is disabled or outside its validity".into()
+            } else {
+                "device not listed and the SSID has no default PSK".into()
+            }),
+        }
     }
 
     /// The enabled, currently valid PSK of `ssid` that reproduces the client's MIC.
@@ -88,6 +155,10 @@ pub struct AuthEvent {
     pub nas: String,
     pub client_mac: String,
     pub ssid: String,
+    /// "easypsk" or "ipsk".
+    pub mode: &'static str,
+    /// iPSK: the device's name, if listed.
+    pub device: Option<String>,
     pub result: &'static str,
     pub psk: Option<String>,
     pub segment: Option<Segment>,
@@ -101,6 +172,15 @@ pub struct SyncStatus {
     pub last_success: Option<i64>,
     pub last_change: Option<i64>,
     pub last_error: Option<String>,
+}
+
+/// Where a client last authenticated through this node (used to disconnect it).
+#[derive(Debug, Clone)]
+pub struct ClientSeen {
+    pub nas: std::net::IpAddr,
+    /// Calling-Station-Id exactly as the controller sent it.
+    pub calling_station_id: Option<Vec<u8>>,
+    pub at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -120,6 +200,7 @@ pub struct Shared {
     pub events: Mutex<VecDeque<AuthEvent>>,
     pub radius_up: AtomicBool,
     pub sync: Mutex<SyncStatus>,
+    pub seen: Mutex<HashMap<MacAddr, ClientSeen>>,
     pub replicas: Mutex<HashMap<String, ReplicaSeen>>,
     pub started_at: i64,
     pub sessions: Mutex<Sessions>,
@@ -141,6 +222,7 @@ impl Shared {
             events: Mutex::new(VecDeque::with_capacity(MAX_EVENTS)),
             radius_up: AtomicBool::new(false),
             sync: Mutex::new(SyncStatus::default()),
+            seen: Mutex::new(HashMap::new()),
             replicas: Mutex::new(HashMap::new()),
             started_at: now(),
             sessions: Mutex::new(Sessions::default()),
@@ -222,11 +304,13 @@ impl Shared {
     pub fn reload(&self) -> Result<()> {
         let _guard = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (db_id, revision) = self.store.version()?;
-        let ssids: HashMap<i64, String> = self
-            .store
-            .ssids()?
-            .into_iter()
-            .map(|s| (s.id, s.name))
+        let ssid_rows = self.store.ssids()?;
+        let ssids: HashMap<i64, String> =
+            ssid_rows.iter().map(|s| (s.id, s.name.clone())).collect();
+        let ipsk_ssids: HashMap<String, Option<i64>> = ssid_rows
+            .iter()
+            .filter(|s| s.mode == "ipsk")
+            .map(|s| (s.name.clone(), s.default_psk_id))
             .collect();
         let old = self.candidates();
         let mut cached: HashMap<(&str, &str), Pmk> = HashMap::new();
@@ -254,26 +338,60 @@ impl Shared {
         let derived: Vec<(String, Candidate)> = pending
             .into_par_iter()
             .map(|(ssid, pass, row)| {
-                let pmk = cached
-                    .get(&(ssid.as_str(), pass.as_str()))
-                    .copied()
-                    .unwrap_or_else(|| derive_pmk(&pass, ssid.as_bytes()));
+                // iPSK never searches by MIC, so it needs no PMK.
+                let pmk = if ipsk_ssids.contains_key(&ssid) {
+                    [0u8; 32]
+                } else {
+                    cached
+                        .get(&(ssid.as_str(), pass.as_str()))
+                        .copied()
+                        .unwrap_or_else(|| derive_pmk(&pass, ssid.as_bytes()))
+                };
                 let c = Candidate {
                     psk_id: row.id,
+                    ssid: ssid.clone(),
                     label: row.label,
                     passphrase: pass,
                     pmk,
                     segment: Segment::from_db(&row.seg_type, &row.seg_value),
                     valid_from: row.valid_from,
                     expire_at: row.expire_at,
+                    avpairs: row
+                        .avpairs
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(String::from)
+                        .collect(),
                 };
                 (ssid, c)
             })
             .collect();
 
         let mut by_ssid: HashMap<String, Vec<Arc<Candidate>>> = HashMap::new();
+        let mut by_id = HashMap::new();
         for (ssid, c) in derived {
-            by_ssid.entry(ssid).or_default().push(Arc::new(c));
+            let c = Arc::new(c);
+            by_id.insert(c.psk_id, c.clone());
+            if !ipsk_ssids.contains_key(&ssid) {
+                by_ssid.entry(ssid).or_default().push(c);
+            }
+        }
+        let mut devices = HashMap::new();
+        for d in self.store.devices()? {
+            match crate::easypsk::parse_mac(d.mac.as_bytes()) {
+                Some(mac) => {
+                    devices.insert(
+                        mac,
+                        Device {
+                            name: d.name,
+                            psk_id: d.psk_id,
+                            enabled: d.enabled,
+                        },
+                    );
+                }
+                None => tracing::error!(mac = %d.mac, "skipping device with an invalid MAC"),
+            }
         }
         let mut clients = Vec::new();
         for c in self.store.clients()? {
@@ -290,6 +408,9 @@ impl Shared {
         }
         let next = Candidates {
             by_ssid,
+            by_id,
+            ipsk_ssids,
+            devices,
             clients,
             db_id,
             revision,
@@ -298,6 +419,7 @@ impl Shared {
         tracing::info!(
             revision,
             psks = next.count(),
+            devices = next.devices.len(),
             controllers = next.clients.len(),
             "loaded PSKs"
         );
@@ -317,6 +439,15 @@ impl Shared {
         }
         ev.push_front(e);
     }
+
+    pub fn saw_client(&self, mac: MacAddr, seen: ClientSeen) {
+        let mut m = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() > 10_000 {
+            let cutoff = now() - 86_400;
+            m.retain(|_, s| s.at > cutoff);
+        }
+        m.insert(mac, seen);
+    }
 }
 
 #[cfg(test)]
@@ -327,6 +458,8 @@ mod tests {
     fn validity_window() {
         let c = Candidate {
             psk_id: 1,
+            ssid: "s".into(),
+            avpairs: vec![],
             label: "x".into(),
             passphrase: "x".into(),
             pmk: [0; 32],
@@ -338,5 +471,66 @@ mod tests {
         assert!(c.valid_at(100));
         assert!(c.valid_at(199));
         assert!(!c.valid_at(200));
+    }
+
+    fn cand(id: i64, ssid: &str, enabled_window: (i64, Option<i64>)) -> Arc<Candidate> {
+        Arc::new(Candidate {
+            psk_id: id,
+            ssid: ssid.into(),
+            label: format!("p{id}"),
+            passphrase: "x".into(),
+            pmk: [0; 32],
+            segment: Segment::None,
+            valid_from: enabled_window.0,
+            expire_at: enabled_window.1,
+            avpairs: vec![],
+        })
+    }
+
+    #[test]
+    fn ipsk_lookup_order() {
+        let mut c = Candidates::default();
+        for p in [
+            cand(1, "IoT", (0, None)),
+            cand(2, "IoT", (0, None)),
+            cand(3, "IoT", (0, Some(50))),
+            cand(4, "Other", (0, None)),
+        ] {
+            c.by_id.insert(p.psk_id, p);
+        }
+        c.ipsk_ssids.insert("IoT".into(), Some(2));
+        let dev = |psk_id, enabled| Device {
+            name: "d".into(),
+            psk_id,
+            enabled,
+        };
+        let (a, b, x, e, f, z) = ([1u8; 6], [2u8; 6], [3u8; 6], [4u8; 6], [5u8; 6], [6u8; 6]);
+        c.devices.insert(a, dev(Some(1), true));
+        c.devices.insert(b, dev(Some(1), false));
+        c.devices.insert(x, dev(Some(3), true));
+        c.devices.insert(e, dev(Some(4), true));
+        c.devices.insert(f, dev(None, true));
+
+        let got = |c: &Candidates, m: &MacAddr| {
+            c.ipsk_lookup("IoT", m, 100).map(|(p, s, _)| (p.psk_id, s))
+        };
+        assert_eq!(got(&c, &a), Ok((1, IpskSource::Device)));
+        assert!(got(&c, &b).unwrap_err().contains("blocked"));
+        assert_eq!(
+            got(&c, &x),
+            Ok((2, IpskSource::Default)),
+            "expired PSK falls back"
+        );
+        assert_eq!(
+            got(&c, &e),
+            Ok((2, IpskSource::Default)),
+            "PSK of another SSID"
+        );
+        assert_eq!(got(&c, &f), Ok((2, IpskSource::Default)));
+        assert_eq!(got(&c, &z), Ok((2, IpskSource::Default)));
+        assert!(c.ipsk_lookup("Nope", &a, 100).is_err());
+        c.ipsk_ssids.insert("IoT".into(), None);
+        assert!(got(&c, &z).is_err());
+        assert_eq!(got(&c, &a), Ok((1, IpskSource::Device)));
     }
 }

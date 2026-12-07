@@ -1,6 +1,6 @@
 [package]
 name = "easypsk-radius"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "RADIUS server for Cisco Catalyst EasyPSK with a web UI and primary/replica redundancy"
 license = "MIT"

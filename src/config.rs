@@ -36,10 +36,14 @@ pub struct Config {
     pub radius_bind: IpAddr,
     pub auth_port: u16,
     pub acct_port: u16,
+    /// Controller port for Disconnect-Requests (RFC 5176).
+    pub coa_port: u16,
     /// From EASYPSK_RADIUS_CLIENTS/SECRET: imported into the database once, on
     /// a primary whose database has no controllers yet.
     pub bootstrap_clients: Vec<RadiusClient>,
     pub require_message_authenticator: bool,
+    /// Log every attribute of every RADIUS packet (secrets masked).
+    pub log_attributes: bool,
     pub max_in_flight: usize,
 
     pub web_bind: IpAddr,
@@ -193,8 +197,10 @@ impl Config {
             radius_bind: env_parse("RADIUS_BIND", IpAddr::from([0, 0, 0, 0]))?,
             auth_port: env_parse("RADIUS_AUTH_PORT", 1812)?,
             acct_port: env_parse("RADIUS_ACCT_PORT", 1813)?,
+            coa_port: env_parse("COA_PORT", 3799)?,
             bootstrap_clients,
             require_message_authenticator: env_bool("REQUIRE_MESSAGE_AUTHENTICATOR", true)?,
+            log_attributes: env_bool("LOG_ATTRIBUTES", false)?,
             max_in_flight: env_parse("MAX_IN_FLIGHT", 256)?,
             web_bind: env_parse("WEB_BIND", IpAddr::from([0, 0, 0, 0]))?,
             web_port: env_parse("WEB_PORT", 8443)?,

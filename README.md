@@ -1,10 +1,28 @@
 # easypsk-radius
 
-A RADIUS server for **Cisco Catalyst EasyPSK**. It runs many WPA2-Personal passphrases on one SSID, and each passphrase can land its clients in its own VLAN or UDN. It ships as one container, with a web UI and **primary/replica redundancy**, built to run on Unraid and on Proxmox.
+A RADIUS server for per-client WPA2-Personal keys on **Cisco Catalyst** WLCs. It runs many passphrases on one SSID, each landing its clients in its own VLAN or UDN. It supports both Cisco methods, chosen per SSID:
+
+- **iPSK (identity PSK)**: the PSK is picked by the client's MAC address before it connects. Works with **FlexConnect local switching**. Listed devices get their own PSK and VLAN; everything else gets the SSID's default PSK.
+- **EasyPSK**: the server finds the PSK from the client's handshake, so no MAC list is needed. Central switching only (the 9800 refuses Easy-PSK on locally switched FlexConnect APs).
+
+It ships as one container, with a web UI and **primary/replica redundancy**, built to run on Unraid and on Proxmox.
 
 It is based on Intility's write-up, ["We built a RADIUS service for Cisco EasyPSK"](https://engineering.intility.com/article/we-built-a-radius-service-for-cisco-easypsk). It cross-checks wire details against [ohminty/cisco-easypsk](https://github.com/ohminty/cisco-easypsk) but contains none of its code.
 
-## How it works
+## How iPSK works
+
+When a client associates, the controller sends a MAC-filtering Access-Request: User-Name and User-Password are the client MAC, Called-Station-Id is `<ap-mac>:<ssid>`. The server looks the MAC up:
+
+1. a **device** entry for that MAC: blocked → Access-Reject; its PSK, if it is enabled, inside its validity window and on this SSID → that PSK
+2. otherwise the **SSID's default PSK** (none set → Access-Reject)
+
+Access-Accept carries `psk-mode=ascii`, `psk=<passphrase>`, the PSK's segment (VLAN Tunnel attributes or UDN) and any **extra Cisco-AVPairs** you set on the PSK (for example `private-group-id=iot-local`). Several PSKs on an iPSK SSID may share a passphrase: they differ by VLAN and AVPairs.
+
+Moving a device to another PSK takes effect when it reconnects. Tick *Reconnect it now* (or click *Reconnect*) and the server sends the controller an RFC 5176 **Disconnect-Request**. It goes to the controller the client last authenticated through on this node, otherwise to every controller listed by a single address.
+
+Because the decision is made from the MAC alone, a guest with a *different* passphrase cannot be told apart from an IoT device: unlisted clients all get the default PSK. Give guests their own SSID, or the default PSK.
+
+## How EasyPSK works
 
 With EasyPSK the client never sends its passphrase. Instead, the controller forwards what it saw of the WPA2 4-way handshake in Cisco vendor attributes:
 
@@ -67,7 +85,7 @@ Settings are environment variables; none of them is a secret. Everything persist
 
 | File in `/data` | What |
 |---|---|
-| `easypsk.db` (+ `-wal`, `-shm`) | SQLite database: SSIDs, PSKs and controllers (secrets encrypted), admin accounts (argon2id hashes) |
+| `easypsk.db` (+ `-wal`, `-shm`) | SQLite database: SSIDs, PSKs and controllers (secrets encrypted), iPSK devices (MAC, name, PSK), admin accounts (argon2id hashes) |
 | `master.key` | master key: generated on the primary, entered once on a replica. Keep an offline copy. |
 | `tls/cert.pem`, `tls/key.pem` | web certificate (self-signed on first start; replace with your own) |
 
@@ -80,6 +98,8 @@ Settings are environment variables; none of them is a secret. Everything persist
 | `EASYPSK_SYNC_MAX_SKEW` | `300` | maximum snapshot age / clock difference, seconds |
 | `EASYPSK_REQUIRE_MESSAGE_AUTHENTICATOR` | `true` | drop Access-Requests without it |
 | `EASYPSK_RADIUS_AUTH_PORT` / `_ACCT_PORT` | `1812` / `1813` | `ACCT_PORT=0` disables accounting |
+| `EASYPSK_COA_PORT` | `3799` | controller port for Disconnect-Requests (outgoing) |
+| `EASYPSK_LOG_ATTRIBUTES` | `false` | log every attribute of every RADIUS packet received and sent; passwords, PSKs and Message-Authenticator are masked |
 | `EASYPSK_RADIUS_BIND` / `EASYPSK_WEB_BIND` | `0.0.0.0` | listen addresses |
 | `EASYPSK_WEB_PORT` | `8443` | web UI and sync |
 | `EASYPSK_WEB_TLS` | `true` | `false` = plain HTTP (behind your own proxy) |
@@ -95,20 +115,27 @@ The container runs as `PUID:PGID` with no capabilities. All of its ports are abo
 
 ## Not yet verified against a real controller
 
-Everything was tested with a controller simulator (`easypsk simulate`), whose handshake math is checked against IEEE 802.11i and hashcat test vectors. These details come from the article and traffic captures, not from Cisco documentation. Check them on your first deployment:
+Everything was tested with a controller simulator (`easypsk simulate`), whose handshake math is checked against IEEE 802.11i and hashcat test vectors, and against a fake WLC for Disconnect-Requests. Set `EASYPSK_LOG_ATTRIBUTES=true` on your first deployment to see exactly what the WLC sends, and check:
+
+iPSK:
+- Whether your release sends Message-Authenticator in MAC-filtering requests. If the log says packets are dropped for lacking it, upgrade IOS XE or set `EASYPSK_REQUIRE_MESSAGE_AUTHENTICATOR=false`.
+- The AVPair for peer-to-peer groups (`private-group-id=…` is what you would put in *extra AVPairs*) and whether peer-to-peer blocking applies across APs in FlexConnect local switching.
+- The Calling-Station-Id format the WLC accepts in a Disconnect-Request. The server repeats the format the WLC sent; before the client was seen it uses `aa-bb-cc-dd-ee-ff`.
+
+EasyPSK:
 
 - The reject reason is sent as Cisco-AVPair `cisco-easy-psk-error-cause=<n>`. The article confirms the attribute name and values, but not this exact encoding.
 - UDN segments use `udn:private-group-id=<id>`, the attribute ISE uses for UDN.
 - `cisco-bssid` is parsed as a MAC address in any common notation (or as 6 raw bytes). `cisco-anonce` is accepted as 32 raw bytes or as 64 hex characters.
 
-`EASYPSK_LOG=debug` logs the reason for every reject.
+Every reject is logged with its reason, and shown under *Recent authentications*.
 
 ## Development
 
 ```sh
 cargo test                         # unit tests, including the IEEE and hashcat vectors
 docker build -t easypsk-radius:dev .
-scripts/test-image.sh              # two-node end-to-end test: sync, revocation, primary loss, promotion
+scripts/test-image.sh              # two-node end-to-end test: iPSK, EasyPSK, CoA, sync, revocation, primary loss, promotion
 ```
 
 License: MIT.

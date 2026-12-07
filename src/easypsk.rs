@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! EasyPSK Access-Request handling.
+//! Access-Request handling. Requests for an iPSK SSID go to `crate::ipsk`;
+//! everything else is treated as EasyPSK.
 //!
 //! The controller sends, besides the usual MAC-filtering attributes, these
 //! Cisco-AVPairs (found by inspecting traffic; not publicly documented):
@@ -13,6 +14,7 @@
 //! The client MAC is the decoded User-Password (MAC filtering), falling back to
 //! Calling-Station-Id. Any missing or malformed field rejects (fail closed).
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -77,6 +79,16 @@ pub fn format_mac(m: &MacAddr) -> String {
         .join(":")
 }
 
+/// The SSID a request is for: `cisco-wlan-ssid`, else the Called-Station-Id suffix.
+pub fn request_ssid(pkt: &Packet) -> Option<String> {
+    match pkt.cisco_values("cisco-wlan-ssid").first() {
+        Some(v) => String::from_utf8(v.to_vec()).ok(),
+        None => pkt
+            .attr_str(radius::ATTR_CALLED_STATION_ID)
+            .and_then(|v| ssid_from_called_station(&v)),
+    }
+}
+
 /// SSID from a Called-Station-Id of the form `<ap-mac>:<ssid>`.
 fn ssid_from_called_station(v: &str) -> Option<String> {
     // aa-bb-cc-dd-ee-ff:SSID or aabbccddeeff:SSID or aa:bb:cc:dd:ee:ff:SSID
@@ -98,7 +110,7 @@ pub fn extract(pkt: &Packet, secret: &[u8]) -> Result<EasyPskRequest, Rejection>
     if eapol.is_empty() {
         return Err(reject(
             MissingAttribute,
-            "no cisco-8021x-data (not an EasyPSK request)",
+            "not an EasyPSK request (no cisco-8021x-data); for iPSK, add this SSID in iPSK mode",
         ));
     }
 
@@ -169,6 +181,9 @@ pub fn accept_reply(c: &Candidate) -> Reply {
     let mut r = Reply::new();
     r.cisco_avpair("psk-mode=ascii");
     r.cisco_avpair(&format!("psk={}", c.passphrase));
+    for pair in &c.avpairs {
+        r.cisco_avpair(pair);
+    }
     match &c.segment {
         Segment::None => {}
         Segment::Vlan(v) => {
@@ -191,13 +206,20 @@ pub fn reject_reply(cause: ErrorCause) -> Reply {
 
 /// Handles a verified Access-Request and returns the encoded response.
 /// Runs the MIC search on a blocking thread.
-pub async fn handle(shared: &Arc<Shared>, pkt: Packet, secret: &[u8], nas: String) -> Vec<u8> {
+pub async fn handle(shared: &Arc<Shared>, pkt: Packet, secret: &[u8], nas: IpAddr) -> Vec<u8> {
     let start = Instant::now();
+    if let Some(ssid) = request_ssid(&pkt)
+        && shared.candidates().is_ipsk(&ssid)
+    {
+        return crate::ipsk::handle(shared, &pkt, secret, nas, ssid, start);
+    }
     let mut event = AuthEvent {
         at: now(),
-        nas,
+        nas: nas.to_string(),
         client_mac: String::new(),
         ssid: String::new(),
+        mode: "easypsk",
+        device: None,
         result: "reject",
         psk: None,
         segment: None,
@@ -258,6 +280,8 @@ mod tests {
     fn cand(pass: &str, ssid: &str, seg: Segment) -> Candidate {
         Candidate {
             psk_id: 1,
+            ssid: ssid.into(),
+            avpairs: vec!["private-group-id=iot-local".into()],
             label: "tenant".into(),
             passphrase: pass.into(),
             pmk: derive_pmk(pass, ssid.as_bytes()),
@@ -360,6 +384,7 @@ mod tests {
         let p = Packet::parse(&v).unwrap();
         assert_eq!(p.cisco_values("psk-mode"), vec![&b"ascii"[..]]);
         assert_eq!(p.cisco_values("psk"), vec![&b"passphrase"[..]]);
+        assert_eq!(p.cisco_values("private-group-id"), vec![&b"iot-local"[..]]);
         assert_eq!(
             p.attr(radius::ATTR_TUNNEL_PRIVATE_GROUP_ID),
             Some(&b"120"[..])

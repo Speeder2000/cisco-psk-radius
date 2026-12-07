@@ -141,12 +141,36 @@ pub fn build_access_request(s: &SimRequest, secret: &[u8], id: u8) -> Vec<u8> {
     encode_request(radius::ACCESS_REQUEST, id, auth, &attrs, secret)
 }
 
-/// `easypsk simulate --server HOST[:PORT] --secret S --ssid SSID --passphrase P`
+/// An iPSK (MAC filtering) Access-Request, as a Catalyst WLC sends when a client
+/// associates. The SSID is only in Called-Station-Id.
+pub fn build_mab_request(ssid: &str, client_mac: &MacAddr, secret: &[u8], id: u8) -> Vec<u8> {
+    let auth: [u8; 16] = rand::random();
+    let plain = hex::encode(client_mac);
+    let dashed = format_mac(client_mac).replace(':', "-");
+    let attrs: Vec<(u8, Vec<u8>)> = vec![
+        (radius::ATTR_USER_NAME, plain.clone().into_bytes()),
+        (
+            radius::ATTR_USER_PASSWORD,
+            hide_password(plain.as_bytes(), secret, &auth),
+        ),
+        (6, 10u32.to_be_bytes().to_vec()), // Service-Type = Call-Check
+        (
+            radius::ATTR_CALLED_STATION_ID,
+            format!("34-5d-a8-0b-b3-60:{ssid}").into_bytes(),
+        ),
+        (radius::ATTR_CALLING_STATION_ID, dashed.into_bytes()),
+        (61, 19u32.to_be_bytes().to_vec()), // NAS-Port-Type = Wireless-802.11
+    ];
+    encode_request(radius::ACCESS_REQUEST, id, auth, &attrs, secret)
+}
+
+/// `easypsk simulate --server HOST[:PORT] --secret S --ssid SSID (--passphrase P | --mac MAC)`
 pub fn run(args: &[String]) -> Result<()> {
     let mut server = None;
     let mut secret = std::env::var("EASYPSK_RADIUS_SECRET").ok();
     let mut ssid = None;
     let mut pass = None;
+    let mut mac = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || {
@@ -159,12 +183,19 @@ pub fn run(args: &[String]) -> Result<()> {
             "--secret" => secret = Some(val()?),
             "--ssid" => ssid = Some(val()?),
             "--passphrase" => pass = Some(val()?),
+            "--mac" => mac = Some(val()?),
             other => bail!("unknown option {other}"),
         }
     }
-    let usage = "usage: easypsk simulate --server HOST[:PORT] --secret SECRET --ssid SSID --passphrase PASSPHRASE";
-    let (Some(server), Some(secret), Some(ssid), Some(pass)) = (server, secret, ssid, pass) else {
+    let usage = "usage: easypsk simulate --server HOST[:PORT] --secret SECRET --ssid SSID --passphrase PASSPHRASE   (EasyPSK)\n       easypsk simulate --server HOST[:PORT] --secret SECRET --ssid SSID --mac MAC                 (iPSK)";
+    let (Some(server), Some(secret), Some(ssid)) = (server, secret, ssid) else {
         bail!(usage)
+    };
+    let mode = match (pass, mac) {
+        (Some(p), None) => Ok(p),
+        (None, Some(m)) => Err(crate::easypsk::parse_mac(m.as_bytes())
+            .with_context(|| format!("--mac {m:?} is not a MAC address"))?),
+        _ => bail!(usage),
     };
     let server = if server.contains(':') {
         server
@@ -176,8 +207,19 @@ pub fn run(args: &[String]) -> Result<()> {
         .next()
         .context("cannot resolve server")?;
 
-    let sim = SimRequest::new(&ssid, &pass);
-    let req = build_access_request(&sim, secret.as_bytes(), rand::random());
+    let (req, client) = match &mode {
+        Ok(pass) => {
+            let sim = SimRequest::new(&ssid, pass);
+            (
+                build_access_request(&sim, secret.as_bytes(), rand::random()),
+                sim.client_mac,
+            )
+        }
+        Err(mac) => (
+            build_mab_request(&ssid, mac, secret.as_bytes(), rand::random()),
+            *mac,
+        ),
+    };
     let req_auth: [u8; 16] = req[4..20].try_into()?;
     let sock = UdpSocket::bind(if addr.is_ipv4() {
         "0.0.0.0:0"
@@ -204,7 +246,7 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     println!(
         "{verdict} from {addr} (client {}, SSID {ssid:?})",
-        format_mac(&sim.client_mac)
+        format_mac(&client)
     );
     for pair in p.cisco_avpairs() {
         let s = String::from_utf8_lossy(pair);
