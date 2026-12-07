@@ -84,7 +84,7 @@ Differences from a direct implementation of the article:
 
 ## Install
 
-See **[docs/INSTALL.md](docs/INSTALL.md)**. It covers Unraid (template, no compose), Proxmox (`docker run`), controller configuration and testing.
+See **[docs/INSTALL.md](docs/INSTALL.md)**. It covers Unraid (template, no compose), Proxmox (a Docker VM with a [compose file](deploy/compose/compose.yaml), or `docker run`), controller configuration, bulk device import and testing.
 
 Settings are environment variables; none of them is a secret. Everything persistent lives in the folder mapped to `/data`:
 

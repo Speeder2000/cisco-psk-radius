@@ -187,6 +187,19 @@ grep -q 'Calling-Station-Id = "24-6f-28-00-00-01"' <<<"$log" || fail "attributes
 grep -q 'psk=<hidden, 21 characters>' <<<"$log" || fail "reply attributes not logged"
 grep -qF -e iot-shared-passphrase -e "$secret" <<<"$log" && fail "a secret appears in the attribute log"
 pass "CISCO_PSK_LOG_ATTRIBUTES logs requests and replies without passphrases or secrets"
+[ "$(api "$primary_ip" POST "/api/psks/$cloud_id/passphrase" '{"passphrase":"iot-rotated-passphrase-x","include_shared":true}')" = 200 ] || fail "rotate: $(cat "$work/body")"
+python3 -c 'import json,sys; assert sorted(json.load(open(sys.argv[1]))["updated"])==["iot-cloud","iot-local"]' "$work/body" || fail "rotate did not cover both groups: $(cat "$work/body")"
+api "$primary_ip" GET /api/psks >/dev/null
+python3 -c 'import json,sys; ps={p["label"]:p["passphrase"] for p in json.load(open(sys.argv[1]))}; assert ps["iot-cloud"]==ps["iot-local"]=="iot-rotated-passphrase-x", ps' "$work/body" || fail "groups not rotated together"
+grep -q 'psk=<24 characters>' <<<"$(simulate_mac "$primary_ip" IoT 24:6f:28:00:00:01)" || fail "new passphrase not served"
+[ "$(api "$primary_ip" POST "/api/psks/$local_id/passphrase" '{"passphrase":"iot-local-only-pass"}')" = 200 ] || fail "rotate one: $(cat "$work/body")"
+api "$primary_ip" GET /api/psks >/dev/null
+python3 -c 'import json,sys; ps={p["label"]:p["passphrase"] for p in json.load(open(sys.argv[1]))}; assert ps["iot-cloud"]=="iot-rotated-passphrase-x" and ps["iot-local"]=="iot-local-only-pass", ps' "$work/body" || fail "rotating one group changed another"
+tenant_a="$(python3 -c 'import json,sys; print(next(p["id"] for p in json.load(open(sys.argv[1])) if p["label"]=="tenant-a"))' "$work/body")"
+[ "$(api "$primary_ip" POST "/api/psks/$tenant_a/passphrase" '{"passphrase":"tenant-b-passphrase"}')" = 400 ] || fail "EasyPSK rotate to a duplicate passphrase accepted"
+[ "$(api "$primary_ip" POST "/api/psks/$tenant_a/passphrase" '{"passphrase":"short"}')" = 400 ] || fail "short passphrase accepted"
+grep -qF -e iot-rotated-passphrase-x -e iot-local-only-pass <<<"$(docker logs "$id-primary" 2>&1)" && fail "a rotated passphrase appears in the log"
+pass "rotate: groups sharing a passphrase change together, or one alone; EasyPSK duplicates refused"
 
 echo "== client details"
 out="$(simulate_acct "$primary_ip" IoT 24:6f:28:00:00:01 shellyplug-s-1A2B3C 10.10.11.23)"

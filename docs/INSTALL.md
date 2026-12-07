@@ -20,7 +20,16 @@ The master key is generated on first start in `/mnt/user/appdata/cisco-psk-radiu
 
 ## 2. Replica on Proxmox
 
-Run Docker in a VM or in a Debian/Ubuntu LXC container (*Options → Features: nesting=1, keyctl=1*), then start the replica. It needs no secrets either:
+The simplest host is a Docker VM. On the Proxmox host, the [community-scripts](https://community-scripts.org/scripts/docker-vm) *Docker VM* script builds one (Debian 13, Docker from get.docker.com). Inside the VM, its [Arcane addon](https://community-scripts.org/docs/tools/addon/arcane) adds a web UI for stacks at `http://<vm-ip>:3552`. Review a script before you run it as root. Notes:
+
+- **Telemetry**: the VM script sends anonymous install statistics only if `/usr/local/community-scripts/diagnostics` on the Proxmox host says `DIAGNOSTICS=yes` (the LXC scripts ask once and write that file). Set it to `DIAGNOSTICS=no` to opt out.
+- **Login**: without Cloud-Init, root logs in on the console without a password. Set one with `passwd` and add your SSH key after the first boot.
+- **Disk**: the default 10 GB is tight for Docker; choose *Advanced* and give it 20–32 GB.
+- **IP**: give the VM a fixed address (a DHCP reservation for its MAC). The WLC talks to it by IP.
+
+Then deploy [deploy/compose/compose.yaml](../deploy/compose/compose.yaml) as a stack: in Arcane, create a project, paste the file and set `CISCO_PSK_PRIMARY_URL` and `CISCO_PSK_NODE_NAME`. It needs no secrets. Data lives in `/opt/cisco-psk-radius` on the VM. To update, pull and redeploy the stack.
+
+Without compose, the same in one command (also fine in a Debian/Ubuntu LXC with *Options → Features: nesting=1, keyctl=1*):
 
 ```sh
 mkdir -p /opt/cisco-psk-radius
@@ -78,6 +87,7 @@ aaa accounting network IPSK-ACCT start-stop group IPSK
 aaa server radius dynamic-author
  client <unraid-ip> server-key 0 <shared secret>
  client <proxmox-ip> server-key 0 <shared secret>
+ port 3799   ! IOS-XE listens on 1700 without this line
 !
 wlan IoT 10 <SSID>
  shutdown
@@ -175,9 +185,20 @@ For **iPSK**, also:
 - **first and last seen** (kept in this node's database across restarts)
 - **Details**: every attribute the WLC sent in the request and in its last accounting packet, secrets hidden
 
+**Many devices at once**: [scripts/import-devices.py](../scripts/import-devices.py) adds devices from a CSV (`mac,name,group[,note][,enabled]`, where `group` is the PSK label and empty means the default). Run it against the primary from any machine with Python 3; it asks for the admin password:
+
+```sh
+./import-devices.py --url https://<primary-ip>:8443 --insecure --dry-run devices.csv   # check
+./import-devices.py --url https://<primary-ip>:8443 --insecure devices.csv             # add
+```
+
+MACs from `show wireless client summary` (`aaaa.bbbb.cccc`) work as they are. Devices already listed are skipped, so it's safe to run again. Phones and laptops use a different private MAC per SSID: list the one they use on this SSID.
+
 Replicas send their authentications and client details to the primary on every sync, so the primary's list covers every node, and you add devices there wherever the client connected.
 
 Example matching a local/cloud IoT split: PSKs `iot-cloud` (VLAN 112) and `iot-local` (VLAN 111, extra AVPair `private-group-id=iot-local`) with the same passphrase, `iot-cloud` as the default, and each local-control device listed with `iot-local`.
+
+On an iPSK SSID each PSK works as a **group**: the PSK table marks it *iPSK group* and shows whether it is the default, how many devices it has and which groups share its passphrase. To change a shared passphrase, click **Rotate** on any of them and choose to change all groups that share it. They change in one step, so a replica never serves a mix. Devices already connected stay connected; each one needs the new passphrase before it next joins.
 
 On an **EasyPSK** SSID two PSKs can't share a passphrase, because the server couldn't tell them apart. Changes reach the replica within the sync interval (10 s by default). Every successful or rejected authentication appears under *Recent authentications* on the node that handled it.
 
@@ -217,7 +238,8 @@ Never run two primaries at the same time. Each would accept edits that the other
 | Reject, cause 6 | The WLAN is not set to Easy-PSK. A request without `cisco-8021x-data` is a plain MAC-filtering request: if the WLAN is meant to be iPSK, set the SSID's mode to iPSK. |
 | iPSK: "device not listed and the SSID has no default PSK" | Set a default PSK on the SSID, or add the device. |
 | iPSK: client accepted but cannot connect | Its passphrase differs from the PSK the server chose for its MAC (check *Recent authentications*), or the VLAN is missing from the flex profile or the AP trunk. Phones use a random MAC per network: list the MAC the phone shows for this network. |
-| Reconnect: "no reply" | The WLC has no `aaa server radius dynamic-author` entry for this host's IP (the Unraid host IP in bridge mode), or UDP 3799 is blocked. |
+| iPSK: client connects but gets an address from the WLAN's default VLAN, not its PSK's | FlexConnect local switching: the PSK's VLAN is missing from the flex profile (`wireless profile flex` → `vlan-name`), so the AP silently keeps the policy VLAN. Add it, and make sure the AP's switch port trunks it. `show wireless client mac-address <mac> detail` shows the VLAN the server sent under *Server Policies*. |
+| Reconnect: "no reply" | Under `aaa server radius dynamic-author` the WLC is missing `port 3799` (IOS-XE listens on 1700 by default; alternatively set `CISCO_PSK_COA_PORT=1700`), has no `client` entry for this host's IP (the Unraid host IP in bridge mode), or UDP 3799 is blocked. |
 | Reconnect: "client not connected" | The client is not associated right now; it gets the new PSK when it next connects. |
 | Replica: "bad sync token" or "signature does not verify" | The replica's `master.key` differs from the primary's. Stop it, delete its `master.key` and `cisco-psk.db`, and set it up again. |
 | Replica: "generated … away from this node's clock" | NTP is not running on one of the hosts. |
