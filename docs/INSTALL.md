@@ -27,7 +27,7 @@ The simplest host is a Docker VM. On the Proxmox host, the [community-scripts](h
 - **Disk**: the default 10 GB is tight for Docker; choose *Advanced* and give it 20–32 GB.
 - **IP**: give the VM a fixed address (a DHCP reservation for its MAC). The WLC talks to it by IP.
 
-Then deploy [deploy/compose/compose.yaml](../deploy/compose/compose.yaml) as a stack: in Arcane, create a project, paste the file and set `CISCO_PSK_PRIMARY_URL` and `CISCO_PSK_NODE_NAME`. It needs no secrets. Data lives in `/opt/cisco-psk-radius` on the VM. To update, pull and redeploy the stack.
+Then deploy [deploy/compose/compose.yaml](../deploy/compose/compose.yaml) as a stack: in Arcane, create a project, paste the file, and put [deploy/compose/.env.example](../deploy/compose/.env.example) in its `.env` with `CISCO_PSK_PRIMARY_URL` and `CISCO_PSK_NODE_NAME` filled in (the other settings are commented out at their defaults). It needs no secrets. Data lives in `/opt/cisco-psk-radius` on the VM. To update, pull and redeploy the stack.
 
 Without compose, the same in one command (also fine in a Debian/Ubuntu LXC with *Options → Features: nesting=1, keyctl=1*):
 
