@@ -1,18 +1,18 @@
-# Installing easypsk-radius
+# Installing cisco-psk-radius
 
 You need two hosts, for example Unraid and Proxmox, that the WLC can reach on UDP 1812/1813 and that can reach each other on TCP 8443. For iPSK reconnects, the hosts send to the WLC on UDP 3799. Keep both clocks in sync with NTP: a replica refuses snapshots that are more than 5 minutes off.
 
-The image is `ghcr.io/speeder2000/easypsk-radius:latest` (amd64 and arm64), published by this repository's GitHub Actions. To build it yourself instead, run `docker build -t easypsk-radius .` in a checkout and use that name.
+The image is `ghcr.io/speeder2000/cisco-psk-radius:latest` (amd64 and arm64), published by this repository's GitHub Actions. To build it yourself instead, run `docker build -t cisco-psk-radius .` in a checkout and use that name.
 
 ## 1. Primary on Unraid (no compose)
 
-1. Copy [`deploy/unraid/easypsk-radius.xml`](../deploy/unraid/easypsk-radius.xml) to `/boot/config/plugins/dockerMan/templates-user/my-easypsk-radius.xml` on the flash drive.
-2. In **Docker → Add Container**, choose **easypsk-radius** under *Template*, set **Role** to `primary` and **Apply**. The template has no password or key fields: secrets are kept in the database (encrypted) and in `master.key`, never in the container settings.
+1. Copy [`deploy/unraid/cisco-psk-radius.xml`](../deploy/unraid/cisco-psk-radius.xml) to `/boot/config/plugins/dockerMan/templates-user/my-cisco-psk-radius.xml` on the flash drive.
+2. In **Docker → Add Container**, choose **cisco-psk-radius** under *Template*, set **Role** to `primary` and **Apply**. The template has no password or key fields: secrets are kept in the database (encrypted) and in `master.key`, never in the container settings.
 3. Open the container's log (Docker tab → container icon → **Logs**) and copy the setup code from the line `no web admin yet: open the web UI and enter setup code XXXX-XXXX-XXXX-XXXX`.
 4. Open the web UI from the container's menu: `https://<unraid-ip>:8443/`. The certificate is self-signed, so expect one browser warning. Enter the setup code and choose the admin user name and password. The code works once.
 5. Under **Controllers**, add your WLC's IP (a subnet works too) and a shared secret (the ⟳ button generates one). You enter the same secret on the WLC. RADIUS requests from anything not listed are dropped.
 
-The master key is generated on first start in `/mnt/user/appdata/easypsk-radius/master.key`. It decrypts the stored PSKs and controller secrets: keep an offline copy with your backups.
+The master key is generated on first start in `/mnt/user/appdata/cisco-psk-radius/master.key`. It decrypts the stored PSKs and controller secrets: keep an offline copy with your backups.
 
 **Networking.** The default `bridge` mode works, and the WLC's real source IP still reaches the container. Disconnect-Requests to the WLC leave from the Unraid host's IP, so that is the address to list under `dynamic-author` on the WLC. If you prefer the container on its own LAN address, choose *Network type: Custom: br0*, give it a fixed IP, and use that IP on the WLC.
 
@@ -23,15 +23,15 @@ The master key is generated on first start in `/mnt/user/appdata/easypsk-radius/
 Run Docker in a VM or in a Debian/Ubuntu LXC container (*Options → Features: nesting=1, keyctl=1*), then start the replica. It needs no secrets either:
 
 ```sh
-mkdir -p /opt/easypsk-radius
-docker run -d --name easypsk-radius --restart unless-stopped \
+mkdir -p /opt/cisco-psk-radius
+docker run -d --name cisco-psk-radius --restart unless-stopped \
   --network host \
-  -v /opt/easypsk-radius:/data \
+  -v /opt/cisco-psk-radius:/data \
   -e EASYPSK_ROLE=replica \
   -e EASYPSK_NODE_NAME=proxmox \
   -e EASYPSK_PRIMARY_URL=https://<unraid-ip>:8443 \
   -e PUID=1000 -e PGID=1000 \
-  ghcr.io/speeder2000/easypsk-radius:latest
+  ghcr.io/speeder2000/cisco-psk-radius:latest
 ```
 
 `--network host` makes the container listen directly on the host's 1812/udp, 1813/udp and 8443/tcp. To use port mapping instead, replace it with `-p 1812:1812/udp -p 1813:1813/udp -p 8443:8443`.
@@ -39,15 +39,15 @@ docker run -d --name easypsk-radius --restart unless-stopped \
 On first start the replica has no master key, so it waits and serves a single page at `https://<proxmox-ip>:8443/`:
 
 1. In the **primary's** web UI, under *Status*, enter your password and click **Show master key**. Copy the key.
-2. Paste it into the replica's page and click **Save key**. The replica checks the key against the primary (a wrong key is refused), saves it to `/opt/easypsk-radius/master.key` and starts normally. Reload the page and log in with the primary's admin account: accounts and controllers are synced from the primary.
+2. Paste it into the replica's page and click **Save key**. The replica checks the key against the primary (a wrong key is refused), saves it to `/opt/cisco-psk-radius/master.key` and starts normally. Reload the page and log in with the primary's admin account: accounts and controllers are synced from the primary.
 
-Plan b, without the web UI: copy `master.key` from the primary's appdata folder to `/opt/easypsk-radius/master.key` (readable by `PUID`, mode 600). The waiting replica picks it up within a few seconds. `docker exec easypsk-radius easypsk show-key` on the primary prints the key too.
+Plan b, without the web UI: copy `master.key` from the primary's appdata folder to `/opt/cisco-psk-radius/master.key` (readable by `PUID`, mode 600). The waiting replica picks it up within a few seconds. `docker exec cisco-psk-radius easypsk show-key` on the primary prints the key too.
 
 Check the replica:
 - Its web UI shows *Read-only replica* and the time of its last sync.
 - The primary's *Status* card lists it as **in sync**.
 
-`docker logs easypsk-radius` explains any sync error, such as a wrong master key, an unreachable primary or clock skew.
+`docker logs cisco-psk-radius` explains any sync error, such as a wrong master key, an unreachable primary or clock skew.
 
 You can run the replica on Unraid and the primary on Proxmox instead. The image and settings are the same; only `EASYPSK_ROLE` and `EASYPSK_PRIMARY_URL` differ.
 
@@ -186,7 +186,7 @@ On an **EasyPSK** SSID two PSKs can't share a passphrase, because the server cou
 From any host listed under **Controllers** (add your test machine's IP temporarily), send a request built exactly like a controller's:
 
 ```sh
-docker run --rm --network host --entrypoint easypsk ghcr.io/speeder2000/easypsk-radius:latest \
+docker run --rm --network host --entrypoint easypsk ghcr.io/speeder2000/cisco-psk-radius:latest \
   simulate --server <node-ip> --secret '<shared secret>' --ssid 'Tenants' --passphrase '<a PSK>'
 ```
 

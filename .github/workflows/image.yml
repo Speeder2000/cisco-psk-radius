@@ -15,7 +15,7 @@ concurrency:
   group: image-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
-  IMAGE: ghcr.io/speeder2000/easypsk-radius
+  IMAGE: ghcr.io/speeder2000/cisco-psk-radius
   # BuildKit's provenance embeds the whole GitHub event payload, which includes
   # the pusher's account email. Keep it out of the image and out of the logs.
   BUILDX_METADATA_PROVENANCE: disabled
@@ -46,11 +46,11 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           load: true
           provenance: false
-          tags: easypsk-radius:test
+          tags: cisco-psk-radius:test
           cache-from: type=gha,scope=image-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
       - name: Two-node end-to-end test
-        run: bash scripts/test-image.sh easypsk-radius:test
+        run: bash scripts/test-image.sh cisco-psk-radius:test
       - name: Log in to GHCR
         if: env.PUBLISH == 'true'
         uses: docker/login-action@v4

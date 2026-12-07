@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>EasyPSK RADIUS</title>
+<title>Cisco PSK RADIUS</title>
 <style>
   :root {
     --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #657085; --line: #e3e6eb;
@@ -56,7 +56,7 @@
 </head>
 <body>
 <header>
-  <h1>EasyPSK RADIUS</h1>
+  <h1>Cisco PSK RADIUS</h1>
   <span class="meta" id="hdr"></span>
   <span class="user" id="userBox" hidden><span class="muted" id="userName"></span><button id="pwBtn">Change password</button><button id="logoutBtn">Log out</button></span>
 </header>
@@ -64,7 +64,7 @@
 <section id="authBox" hidden>
   <form id="setupForm" hidden>
     <h2>First-time setup</h2>
-    <p class="muted" style="margin:0">Create the admin account. The setup code is printed in this container's log (Unraid: Docker tab → container icon → Logs; elsewhere: <code>docker logs easypsk-radius</code>).</p>
+    <p class="muted" style="margin:0">Create the admin account. The setup code is printed in this container's log (Unraid: Docker tab → container icon → Logs; elsewhere: <code>docker logs cisco-psk-radius</code>).</p>
     <label>Setup code<input name="setup_code" class="secret" autocomplete="off" required></label>
     <label>User name<input name="username" value="admin" autocomplete="username" required></label>
     <label>Password (at least 10 characters)<input name="password" type="password" autocomplete="new-password" required minlength="10"></label>

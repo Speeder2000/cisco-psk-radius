@@ -43,10 +43,10 @@ EXPOSE 1812/udp 1813/udp 8443/tcp
 HEALTHCHECK --interval=30s --timeout=6s --start-period=20s --retries=3 \
     CMD ["/usr/local/bin/easypsk", "healthcheck"]
 
-LABEL org.opencontainers.image.title="easypsk-radius" \
+LABEL org.opencontainers.image.title="cisco-psk-radius" \
       org.opencontainers.image.description="RADIUS server for Cisco Catalyst iPSK and EasyPSK with a web UI and primary/replica redundancy" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.source="https://github.com/Speeder2000/easypsk-radius"
+      org.opencontainers.image.source="https://github.com/Speeder2000/cisco-psk-radius"
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/easypsk-entrypoint"]
 CMD ["serve"]

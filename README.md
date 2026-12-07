@@ -1,4 +1,4 @@
-# easypsk-radius
+# cisco-psk-radius
 
 A RADIUS server for per-client WPA2-Personal keys on **Cisco Catalyst** WLCs. It runs many passphrases on one SSID, each landing its clients in its own VLAN or UDN. It supports both Cisco methods, chosen per SSID:
 
@@ -6,6 +6,8 @@ A RADIUS server for per-client WPA2-Personal keys on **Cisco Catalyst** WLCs. It
 - **EasyPSK**: the server finds the PSK from the client's handshake, so no MAC list is needed. Central switching only (the 9800 refuses Easy-PSK on locally switched FlexConnect APs).
 
 It ships as one container, with a web UI and **primary/replica redundancy**, built to run on Unraid and on Proxmox.
+
+This is an independent project, not affiliated with or endorsed by Cisco. Cisco and Catalyst are trademarks of Cisco Systems, Inc. The project was called easypsk-radius; settings keep the `EASYPSK_` prefix and the command is still `easypsk`.
 
 It is based on Intility's write-up, ["We built a RADIUS service for Cisco EasyPSK"](https://engineering.intility.com/article/we-built-a-radius-service-for-cisco-easypsk). It cross-checks wire details against [ohminty/cisco-easypsk](https://github.com/ohminty/cisco-easypsk) but contains none of its code.
 
@@ -140,7 +142,7 @@ Every reject is logged with its reason, and shown under *Recent authentications*
 
 ```sh
 cargo test                         # unit tests, including the IEEE and hashcat vectors
-docker build -t easypsk-radius:dev .
+docker build -t cisco-psk-radius:dev .
 scripts/test-image.sh              # two-node end-to-end test: iPSK, EasyPSK, CoA, sync, revocation, primary loss, promotion
 ```
 

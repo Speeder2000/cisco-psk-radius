@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! EasyPSK RADIUS: a RADIUS server for Cisco Catalyst EasyPSK and identity PSK
+//! Cisco PSK RADIUS: a RADIUS server for Cisco Catalyst EasyPSK and identity PSK
 //! (iPSK), with a web UI
 //! and primary/replica redundancy, in one container.
 

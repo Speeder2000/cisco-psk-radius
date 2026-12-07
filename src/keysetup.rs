@@ -109,7 +109,7 @@ async fn submit(State(setup): State<Arc<Setup>>, Json(s): Json<Submit>) -> Respo
 
 const PAGE: &str = r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>EasyPSK RADIUS: replica setup</title>
+<title>Cisco PSK RADIUS: replica setup</title>
 <style>
   :root { --bg:#f6f7f9; --card:#fff; --text:#1d2330; --muted:#657085; --line:#e3e6eb; --accent:#1f6feb; --bad:#cf222e; --ok:#1a7f37;
           font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px; }

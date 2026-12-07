@@ -18,10 +18,10 @@
 #   vendor, first/last seen kept across a restart), device sync to the replica,
 #   and the replica's authentications reported to the primary
 #
-# Usage: scripts/test-image.sh [image]   (default easypsk-radius:dev)
+# Usage: scripts/test-image.sh [image]   (default cisco-psk-radius:dev)
 set -Eeuo pipefail
 
-image="${1:-easypsk-radius:dev}"
+image="${1:-cisco-psk-radius:dev}"
 id="easypsk-test-$$"
 net="$id-net"
 subnet="172.31.253.0/24"
