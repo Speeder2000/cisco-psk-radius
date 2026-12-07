@@ -453,6 +453,26 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Sets one new (sealed) passphrase on several PSKs in one revision, so a
+    /// replica never sees only some of them changed. Returns how many changed.
+    pub fn set_passphrase(&self, ids: &[i64], passphrase_enc: &str) -> Result<usize> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let t = now();
+        let mut n = 0;
+        for id in ids {
+            n += tx.execute(
+                "UPDATE psks SET passphrase_enc = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, passphrase_enc, t],
+            )?;
+        }
+        if n > 0 {
+            bump(&tx)?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
     pub fn delete_psk(&self, id: i64) -> Result<bool> {
         let mut c = self.conn();
         let tx = c.transaction()?;

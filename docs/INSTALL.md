@@ -198,6 +198,8 @@ Replicas send their authentications and client details to the primary on every s
 
 Example matching a local/cloud IoT split: PSKs `iot-cloud` (VLAN 112) and `iot-local` (VLAN 111, extra AVPair `private-group-id=iot-local`) with the same passphrase, `iot-cloud` as the default, and each local-control device listed with `iot-local`.
 
+On an iPSK SSID each PSK works as a **group**: the PSK table marks it *iPSK group* and shows whether it is the default, how many devices it has and which groups share its passphrase. To change a shared passphrase, click **Rotate** on any of them and choose to change all groups that share it. They change in one step, so a replica never serves a mix. Devices already connected stay connected; each one needs the new passphrase before it next joins.
+
 On an **EasyPSK** SSID two PSKs can't share a passphrase, because the server couldn't tell them apart. Changes reach the replica within the sync interval (10 s by default). Every successful or rejected authentication appears under *Recent authentications* on the node that handled it.
 
 ## 5. Test without a client

@@ -62,6 +62,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/ssids/{id}", put(update_ssid).delete(delete_ssid))
         .route("/api/psks", get(list_psks).post(create_psk))
         .route("/api/psks/{id}", put(update_psk).delete(delete_psk))
+        .route("/api/psks/{id}/passphrase", post(rotate_passphrase))
         .route("/api/devices", get(list_devices).post(create_device))
         .route(
             "/api/devices/{id}",
@@ -1046,6 +1047,66 @@ async fn update_psk(
     shared.reload_async().await?;
     tracing::info!(id, label = %f.label, "PSK updated");
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct RotateInput {
+    passphrase: String,
+    /// iPSK: also change every other PSK (group) of the SSID that has the
+    /// same current passphrase, since devices can't tell them apart.
+    #[serde(default)]
+    include_shared: bool,
+}
+
+/// PSKs of the same SSID whose passphrase equals PSK `id`'s, `id` excluded.
+fn sharing_passphrase(shared: &Shared, id: i64) -> AppResult<Vec<crate::store::PskRow>> {
+    let rows = shared.store.psks()?;
+    let me = rows
+        .iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such PSK".into()))?;
+    let mine = shared.keys.open(&me.passphrase_enc).ok();
+    Ok(rows
+        .iter()
+        .filter(|r| r.ssid_id == me.ssid_id && r.id != id)
+        .filter(|r| mine.is_some() && shared.keys.open(&r.passphrase_enc).ok() == mine)
+        .cloned()
+        .collect())
+}
+
+async fn rotate_passphrase(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<i64>,
+    Json(inp): Json<RotateInput>,
+) -> AppResult<Json<serde_json::Value>> {
+    writable(&shared)?;
+    if !valid_passphrase(&inp.passphrase) {
+        return Err(bad("passphrase must be 8 to 63 printable ASCII characters"));
+    }
+    let row = shared
+        .store
+        .psk(id)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such PSK".into()))?;
+    let ipsk = ssid_mode(&shared, row.ssid_id)? == "ipsk";
+    let mut targets = vec![row.clone()];
+    if ipsk && inp.include_shared {
+        targets.extend(sharing_passphrase(&shared, id)?);
+    }
+    let ids: Vec<i64> = targets.iter().map(|r| r.id).collect();
+    if !ipsk
+        && let Some(other) = duplicate_passphrase(&shared, row.ssid_id, &inp.passphrase, Some(id))?
+    {
+        return Err(bad(format!(
+            "PSK {other:?} on this EasyPSK SSID already uses that passphrase"
+        )));
+    }
+    shared
+        .store
+        .set_passphrase(&ids, &shared.keys.seal(&inp.passphrase))?;
+    shared.reload_async().await?;
+    let labels: Vec<&str> = targets.iter().map(|r| r.label.as_str()).collect();
+    tracing::info!(?labels, "passphrase changed");
+    Ok(Json(json!({ "updated": labels })))
 }
 
 async fn delete_psk(

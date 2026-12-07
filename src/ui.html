@@ -130,8 +130,8 @@
 
   <section>
     <h2>SSIDs</h2>
-    <p class="muted" style="margin-top:0">Add each WLAN exactly as it is broadcast (case-sensitive). <b>EasyPSK</b>: the server finds the PSK from the client's handshake (central switching only). <b>iPSK</b>: the PSK is chosen by the client's MAC address (works with FlexConnect local switching): listed devices get their own PSK, everything else gets the SSID's default PSK, or is rejected if there is none.</p>
-    <table><thead><tr><th>SSID</th><th>Description</th><th>Mode</th><th>Default PSK (iPSK)</th><th>PSKs</th><th></th></tr></thead><tbody id="ssids"></tbody></table>
+    <p class="muted" style="margin-top:0">Add each WLAN exactly as it is broadcast (case-sensitive). <b>EasyPSK</b>: the server finds the PSK from the client's handshake (central switching only). <b>iPSK</b>: the PSK is chosen by the client's MAC address (works with FlexConnect local switching): each PSK is a <b>group</b> (a VLAN or segment plus AVPairs); listed devices get their group, everything else gets the SSID's default group, or is rejected if there is none. Groups may share one passphrase: <b>Rotate</b> changes it on all of them at once.</p>
+    <table><thead><tr><th>SSID</th><th>Description</th><th>Mode</th><th>Default group (iPSK)</th><th>PSKs</th><th></th></tr></thead><tbody id="ssids"></tbody></table>
     <form class="grid writes" id="ssidForm" style="margin-top:12px">
       <label>SSID<input name="ssid_name" maxlength="32" required></label>
       <label>Mode<select name="mode"><option value="ipsk">iPSK (MAC lookup)</option><option value="easypsk">EasyPSK (handshake)</option></select></label>
@@ -182,13 +182,13 @@
       <h2>Devices (iPSK)</h2>
       <input id="filterDev" placeholder="Filter…" style="width:180px">
     </div>
-    <p class="muted" style="margin-top:0">Clients of an iPSK SSID that need a PSK other than the SSID's default. Use “Add” in Recent authentications to list a client that has tried to connect. A blocked device is rejected.</p>
-    <table><thead><tr><th>Name</th><th>MAC address</th><th>Hostname / IP</th><th>PSK</th><th>State</th><th>First seen</th><th>Last seen</th><th></th></tr></thead><tbody id="devices"></tbody></table>
+    <p class="muted" style="margin-top:0">Clients of an iPSK SSID that belong in a group (PSK) other than the SSID's default. Use “Add” in Recent authentications to list a client that has tried to connect. A blocked device is rejected.</p>
+    <table><thead><tr><th>Name</th><th>MAC address</th><th>Hostname / IP</th><th>Group</th><th>State</th><th>First seen</th><th>Last seen</th><th></th></tr></thead><tbody id="devices"></tbody></table>
     <form class="grid writes" id="devForm" style="margin-top:12px">
       <input type="hidden" name="dev_id">
       <label>MAC address<input name="mac" class="secret" placeholder="24:6f:28:aa:bb:cc" required maxlength="17"></label>
       <label>Name<input name="name" maxlength="64"></label>
-      <label>PSK<select name="psk_id"></select></label>
+      <label>Group (PSK)<select name="psk_id"></select></label>
       <label>Note<input name="note" maxlength="500"></label>
       <label class="row" style="flex-direction:row;align-items:center"><input type="checkbox" name="enabled" checked style="width:auto"> Allowed (untick to block)</label>
       <label class="row" style="flex-direction:row;align-items:center" title="Sends a RADIUS Disconnect-Request (CoA) to the controller"><input type="checkbox" name="reconnect" checked style="width:auto"> Reconnect it now</label>
@@ -344,6 +344,9 @@ function renderPsks() {
   const ft = $("#filterText").value.toLowerCase();
   const reveal = $("#reveal").checked;
   const list = state.psks.filter((p) => (!fs || String(p.ssid_id) === fs) && (!ft || (p.label + " " + p.note + " " + p.seg_value).toLowerCase().includes(ft)));
+  const ssidOf = Object.fromEntries(state.ssids.map((s) => [s.id, s]));
+  const devCount = {};
+  for (const d of state.devices) if (d.psk_id != null) devCount[d.psk_id] = (devCount[d.psk_id] || 0) + 1;
   $("#psks").replaceChildren(...list.map((p) => {
     let st, cls;
     if (!p.enabled) [st, cls] = ["disabled", "muted"];
@@ -353,7 +356,7 @@ function renderPsks() {
     else [st, cls] = ["active", "ok"];
     const validity = (p.expire_at ? `until ${fmtTime(p.expire_at)}` : "no expiry") + (p.valid_from > now ? ` · from ${fmtTime(p.valid_from)}` : "");
     return el("tr", { class: st === "active" ? "" : "off", title: p.note || "" },
-      el("td", {}, el("b", {}, p.label), p.note ? el("div", { class: "muted" }, p.note) : null),
+      el("td", {}, el("b", {}, p.label), groupInfo(p, ssidOf[p.ssid_id], devCount[p.id] || 0), p.note ? el("div", { class: "muted" }, p.note) : null),
       el("td", {}, p.ssid),
       el("td", { class: "secret" }, reveal ? (p.passphrase ?? "?") : "••••••••",
         el("button", { style: "margin-left:6px;padding:1px 6px", title: "Copy", onclick: () => navigator.clipboard.writeText(p.passphrase || "").then(() => toast("Copied")) }, "⧉")),
@@ -362,9 +365,43 @@ function renderPsks() {
       el("td", {}, el("span", { class: "pill " + cls }, st)),
       el("td", {}, el("div", { class: "row" },
         el("button", { disabled: isReplica(), onclick: () => editPsk(p) }, "Edit"),
+        el("button", { disabled: isReplica() || p.passphrase == null, title: "Set a new passphrase", onclick: () => rotatePsk(p) }, "Rotate"),
         el("button", { class: "danger", disabled: isReplica(), onclick: () => delPsk(p) }, "Delete"))));
   }));
   if (!list.length) $("#psks").append(el("tr", {}, el("td", { colSpan: 7, class: "muted" }, state.psks.length ? "No PSKs match the filter." : "No PSKs yet.")));
+}
+
+// Other PSKs of the same SSID with the same passphrase as p.
+function sharingWith(p) {
+  return p.passphrase == null ? [] : state.psks.filter((o) => o.id !== p.id && o.ssid_id === p.ssid_id && o.passphrase === p.passphrase);
+}
+
+function groupInfo(p, ssid, devices) {
+  if (!ssid || ssid.mode !== "ipsk") return null;
+  const shared = sharingWith(p).map((o) => o.label);
+  return el("div", { class: "sub" }, join(
+    "iPSK group",
+    ssid.default_psk_id === p.id ? "default" : null,
+    devices ? `${devices} device${devices === 1 ? "" : "s"}` : null,
+    shared.length ? `same passphrase as ${shared.join(", ")}` : null));
+}
+
+async function rotatePsk(p) {
+  const ssid = state.ssids.find((s) => s.id === p.ssid_id);
+  const others = ssid && ssid.mode === "ipsk" ? sharingWith(p) : [];
+  let includeShared = false;
+  if (others.length) {
+    includeShared = confirm(`"${p.label}" shares its passphrase with ${others.map((o) => `"${o.label}"`).join(", ")}.\n\nOK: change it on all of them (usual for groups).\nCancel: change only "${p.label}".`);
+  }
+  const pass = prompt("New passphrase (8–63 characters). A random one is suggested:", generatePassphrase());
+  if (pass == null) return;
+  const names = [p, ...(includeShared ? others : [])].map((o) => `"${o.label}"`).join(", ");
+  if (!confirm(`Change the passphrase of ${names}?\n\nEvery device using it must be given the new passphrase; until then it can't join. Connected devices stay connected until they reconnect.`)) return;
+  try {
+    const r = await api(`/api/psks/${p.id}/passphrase`, { method: "POST", body: { passphrase: pass, include_shared: includeShared } });
+    toast(`Passphrase changed: ${r.updated.join(", ")}`);
+    loadAll();
+  } catch (e) { toast(e.message, true); }
 }
 
 const join = (...xs) => xs.filter((x) => x != null && x !== "").join(" · ");
