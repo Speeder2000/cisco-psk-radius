@@ -293,6 +293,24 @@ fn attr_name(t: u8) -> Option<&'static str> {
         87 => "NAS-Port-Id",
         95 => "NAS-IPv6-Address",
         101 => "Error-Cause",
+        102 => "EAP-Key-Name",
+        168 => "Framed-IPv6-Address",
+        _ => return None,
+    })
+}
+
+const VENDOR_AIRESPACE: u32 = 14179;
+
+/// Names from the Cisco/Airespace RADIUS dictionary for vendor attributes a
+/// 9800 sends.
+fn vendor_attr_name(vendor: u32, t: u8) -> Option<&'static str> {
+    Some(match (vendor, t) {
+        (VENDOR_AIRESPACE, 1) => "Airespace-WLAN-Id",
+        (VENDOR_AIRESPACE, 2) => "Airespace-QoS-Level",
+        (VENDOR_AIRESPACE, 3) => "Airespace-DSCP",
+        (VENDOR_AIRESPACE, 4) => "Airespace-802.1p-Tag",
+        (VENDOR_AIRESPACE, 5) => "Airespace-Interface-Name",
+        (VENDOR_AIRESPACE, 6) => "Airespace-ACL-Name",
         _ => return None,
     })
 }
@@ -328,6 +346,11 @@ pub fn describe(attrs: &[(u8, Vec<u8>)]) -> Vec<String> {
                 v[1],
                 v[2],
                 v[3]
+            )),
+            95 | 168 if v.len() == 16 => out.push(format!(
+                "{} = {}",
+                attr_name(*t).expect("named"),
+                std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&v[..]).expect("len 16"))
             )),
             ATTR_VENDOR_SPECIFIC if v.len() >= 4 => {
                 let vendor = u32::from_be_bytes(v[..4].try_into().expect("len 4"));
@@ -372,10 +395,12 @@ pub fn describe(attrs: &[(u8, Vec<u8>)]) -> Vec<String> {
                             }
                             None => format!("Cisco-AVPair = {}", show_value(val)),
                         }
+                    } else if let Some(name) = vendor_attr_name(vendor, vt) {
+                        format!("{name} = {}", show_value(val))
                     } else {
                         let vname = match vendor {
                             VENDOR_CISCO => "Cisco".to_string(),
-                            14179 => "Airespace".to_string(),
+                            VENDOR_AIRESPACE => "Airespace".to_string(),
                             n => n.to_string(),
                         };
                         format!("Vendor-{vname}-{vt} = {}", show_value(val))
@@ -612,6 +637,20 @@ mod tests {
                     cisco_vsa("dhcp-option", &[0, 12, 0, 4, b'p', b'l', b'u', b'g']),
                 ),
                 (61, 19u32.to_be_bytes().to_vec()),
+                (102, b"0123".to_vec()),
+                (
+                    168,
+                    "2001:db8::7"
+                        .parse::<std::net::Ipv6Addr>()
+                        .unwrap()
+                        .octets()
+                        .to_vec(),
+                ),
+                (ATTR_VENDOR_SPECIFIC, {
+                    let mut v = 14179u32.to_be_bytes().to_vec();
+                    v.extend([1, 6, 0, 0, 0, 10]);
+                    v
+                }),
             ],
             SECRET,
         );
@@ -626,6 +665,9 @@ mod tests {
         assert!(d.contains("\"dhcp-option\" type 12 = \"plug\""), "{d}");
         assert!(d.contains("NAS-Port-Type = 19"), "{d}");
         assert!(d.contains("\"cisco-anonce=\" 0x0000"), "{d}");
+        assert!(d.contains("EAP-Key-Name = \"0123\""), "{d}");
+        assert!(d.contains("Framed-IPv6-Address = 2001:db8::7"), "{d}");
+        assert!(d.contains("Airespace-WLAN-Id = 10 (0x0000000a)"), "{d}");
     }
 
     #[test]
