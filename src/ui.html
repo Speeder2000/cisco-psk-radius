@@ -4,14 +4,20 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cisco PSK RADIUS</title>
+<script>
+  // Apply the saved theme before the page paints, so it never flashes the wrong colors.
+  try { const t = localStorage.getItem("theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
+</script>
 <style>
   :root {
     --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #657085; --line: #e3e6eb;
     --accent: #1f6feb; --ok: #1a7f37; --warn: #9a6700; --bad: #cf222e;
     font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px;
   }
+  :root { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; --bg: #0d1117; --card: #161b22; --text: #e6edf3; --muted: #8b949e; --line: #30363d; --accent: #4493f8; --ok: #3fb950; --warn: #d29922; --bad: #f85149; }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #0d1117; --card: #161b22; --text: #e6edf3; --muted: #8b949e; --line: #30363d; --accent: #4493f8; --ok: #3fb950; --warn: #d29922; --bad: #f85149; }
+    :root:not([data-theme="light"]) { color-scheme: dark; --bg: #0d1117; --card: #161b22; --text: #e6edf3; --muted: #8b949e; --line: #30363d; --accent: #4493f8; --ok: #3fb950; --warn: #d29922; --bad: #f85149; }
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text); }
@@ -45,7 +51,8 @@
   #authBox { max-width: 420px; margin: 60px auto; }
   #authBox form { display: grid; gap: 12px; }
   .code { font-family: ui-monospace, monospace; font-size: 18px; letter-spacing: 1px; user-select: all; }
-  header .user { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  header .right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  header .user { display: flex; gap: 8px; align-items: center; }
   [hidden] { display: none !important; }
   .sub { color: var(--muted); font-size: 12px; }
   tr.details td { background: var(--bg); }
@@ -69,7 +76,10 @@
 <header>
   <h1>Cisco PSK RADIUS</h1>
   <span class="meta" id="hdr"></span>
-  <span class="user" id="userBox" hidden><span class="muted" id="userName"></span><button id="pwBtn">Change password</button><button id="logoutBtn">Log out</button></span>
+  <span class="right">
+    <span class="user" id="userBox" hidden><span class="muted" id="userName"></span><button id="pwBtn">Change password</button><button id="logoutBtn">Log out</button></span>
+    <button id="themeBtn" title="Switch between automatic, light and dark colors"></button>
+  </span>
 </header>
 
 <section id="authBox" hidden>
@@ -731,6 +741,24 @@ $("#loginForm").addEventListener("submit", async (ev) => {
     f.password.value = ""; refreshSession();
   } catch (e) { toast(e.message, true); }
 });
+
+// Theme: Auto follows the system setting; Light and Dark override it.
+const THEMES = ["auto", "light", "dark"];
+const THEME_LABEL = { auto: "◐ Auto", light: "☀ Light", dark: "☾ Dark" };
+function currentTheme() { return document.documentElement.dataset.theme || "auto"; }
+function renderThemeBtn() {
+  const t = currentTheme();
+  $("#themeBtn").textContent = THEME_LABEL[t];
+  $("#themeBtn").setAttribute("aria-label", "Color theme: " + t + " (click to change)");
+}
+$("#themeBtn").addEventListener("click", () => {
+  const next = THEMES[(THEMES.indexOf(currentTheme()) + 1) % THEMES.length];
+  if (next === "auto") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = next;
+  try { if (next === "auto") localStorage.removeItem("theme"); else localStorage.setItem("theme", next); } catch {}
+  renderThemeBtn();
+});
+renderThemeBtn();
 
 $("#logoutBtn").addEventListener("click", async () => {
   await fetch("/api/logout", { method: "POST" }).catch(() => {});
